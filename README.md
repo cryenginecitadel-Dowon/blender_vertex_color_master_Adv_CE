@@ -29,6 +29,9 @@ This fork keeps the original VCM workflow intact and adds CryEngine-focused auto
 - Uses the modern `color_attributes` API instead of the deprecated `vertex_colors`.
 - Handles both *Face Corner* and *Point* color attributes (point attributes are converted to face corner for painting).
 - Targets **Blender 5.3**, minimum **Blender 4.2**.
+- **Brush colors follow Blender 5.x Unified Color.** Since Blender 5.0 the paint color is usually the shared (unified) color of the paint mode, and in 5.3 the *Use Unified Color* toggle is stored per brush. The color swatches in the VCM panel, *Match Active Channels*, *Use Grayscale*, color flip and the gradient tools now read and write the color you actually paint with.
+- **Isolate Channel keeps brush colors in sync with undo.** The original brush colors are kept outside the undo history, so after *Isolate*, *Apply* or *Discard*, Ctrl+Z / Ctrl+Shift+Z and the Redo panel always leave the brush grayscale while a channel is isolated and restore the original colors when it is not.
+- **Brush switching works with brush assets.** *Mix / Add / Sub* only change the blend mode of the current paint brush; when the brush type has to change (Blur ↔ Paint), a matching brush is found in Blender's bundled Vertex Paint brushes (*Paint Soft* first) instead of relying on fixed brush names.
 - **Redo panel fixes** (Adjust Last Operation), which the original author lists as an open issue for the Blender 4.x port:
   - *Linear / Circular Gradient* can be adjusted after drawing (colors, circular, hue blend).
   - *Random Mesh Island Colors*, *Islands* and *Blur Channel Values* no longer switch to Edit / Weight Paint mode internally; they work directly on mesh data, which is also faster.
@@ -70,7 +73,7 @@ You'll find it in the **VCM** sidebar tab in Vertex Paint mode, under **CryEngin
 
 ## Roadmap
 
-- **Redo panel:** most issues fixed in 0.92.0. Brush color handling of *Isolate Channel* / *Apply* under undo still needs checking on Blender 4.3+.
+- **Redo panel:** fixed in 0.92.0 / 0.93.0 for the gradient, island, blur, channel and isolate tools.
 - **More CryEngine vertex color helpers:** additional setups used by CryEngine assets beyond vegetation bending.
 
 Feedback and issue reports from CryEngine artists are very welcome.
@@ -81,6 +84,7 @@ Feedback and issue reports from CryEngine artists are very welcome.
 
 | Version | Changes |
 |---|---|
+| 0.93.0 | Blender 5.x Unified Color support, undo-safe Isolate brush colors, brush asset switching for Mix / Add / Sub / Blur |
 | 0.92.0 | Redo panel fixes: gradient, island colors, channel blur, Fill / Invert / Posterize channels |
 | 0.91.3 | Split leaves are detected automatically; the red channel method is chosen per leaf |
 | 0.91.2 | Red channel paints the open mesh border at full value |

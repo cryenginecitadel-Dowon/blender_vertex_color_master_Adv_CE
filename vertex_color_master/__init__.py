@@ -39,7 +39,7 @@ from . import vcm_crybend
 bl_info = {
     "name": "Vertex Color Master",
     "author": "Andrew Palmer (Updated for Blender 5.3)",
-    "version": (0, 92, 0),
+    "version": (0, 93, 0),
     "blender": (5, 3, 0),
     "location": "Vertex Paint | View3D > VCM",
     "description": "Tools for manipulating vertex color / color attribute data (Blender 5.3 compatible).",
@@ -51,6 +51,7 @@ bl_info = {
 
 classes = (
     vcm_main.VertexColorMasterProperties,
+    vcm_main.VertexColorMasterIsolateBrush,
     vcm_ops.VERTEXCOLORMASTER_OT_QuickFill,
     vcm_ops.VERTEXCOLORMASTER_OT_Fill,
     vcm_ops.VERTEXCOLORMASTER_OT_Invert,
@@ -81,6 +82,21 @@ classes = (
 addon_keymaps = []
 
 
+@bpy.app.handlers.persistent
+def _vcm_undo_redo_post(*_args):
+    """After undo / redo, keep the brush colors in sync with the isolate state."""
+    try:
+        ctx = bpy.context
+        obj = ctx.active_object
+        if obj is not None and obj.type == 'MESH' and obj.mode == 'VERTEX_PAINT':
+            vcm_helpers.isolate_brush_sync(ctx)
+    except Exception:
+        pass
+
+
+_undo_handlers = (bpy.app.handlers.undo_post, bpy.app.handlers.redo_post)
+
+
 def register():
     for c in classes:
         bpy.utils.register_class(c)
@@ -88,6 +104,12 @@ def register():
     bpy.types.Scene.vertex_color_master_settings = bpy.props.PointerProperty(
         type=vcm_main.VertexColorMasterProperties
     )
+    bpy.types.WindowManager.vcm_isolate_brush = bpy.props.PointerProperty(
+        type=vcm_main.VertexColorMasterIsolateBrush
+    )
+    for handlers in _undo_handlers:
+        if _vcm_undo_redo_post not in handlers:
+            handlers.append(_vcm_undo_redo_post)
 
     wm = bpy.context.window_manager
     if wm and wm.keyconfigs.addon:
@@ -112,6 +134,12 @@ def unregister():
                 pass
         addon_keymaps.clear()
 
+    for handlers in _undo_handlers:
+        if _vcm_undo_redo_post in handlers:
+            handlers.remove(_vcm_undo_redo_post)
+
+    if hasattr(bpy.types.WindowManager, "vcm_isolate_brush"):
+        del bpy.types.WindowManager.vcm_isolate_brush
     if hasattr(bpy.types.Scene, "vertex_color_master_settings"):
         del bpy.types.Scene.vertex_color_master_settings
 

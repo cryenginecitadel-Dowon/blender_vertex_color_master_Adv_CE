@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "vertex_color_master"
-version = "0.92.0"
+version = "0.93.0"
 name = "Vertex Color Master"
 tagline = "Tools for manipulating vertex color / color attribute data"
 maintainer = "Andrew Palmer (Blender 5.3 Port)"

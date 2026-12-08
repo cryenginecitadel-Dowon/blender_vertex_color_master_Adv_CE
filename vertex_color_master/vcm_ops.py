@@ -274,8 +274,7 @@ class VERTEXCOLORMASTER_OT_Gradient(bpy.types.Operator):
 
         if self._handle is None:
             if event.type == 'LEFTMOUSE' and event.value == 'PRESS':
-                vp = getattr(context.tool_settings, "vertex_paint", None)
-                brush = getattr(vp, "brush", None) if vp else None
+                brush = get_paint_color_source(context)
                 c1 = tuple(brush.color) if brush else (1.0, 0.0, 0.0)
                 c2 = tuple(brush.secondary_color) if brush else (0.0, 0.0, 0.0)
 
@@ -1094,55 +1093,34 @@ class VERTEXCOLORMASTER_OT_EditBrushSettings(bpy.types.Operator):
         if vp is None:
             return {'CANCELLED'}
 
-        prev_brush = vp.brush
-        c1 = tuple(prev_brush.color) if prev_brush else (1.0, 1.0, 1.0)
-        c2 = tuple(prev_brush.secondary_color) if prev_brush else (0.0, 0.0, 0.0)
+        prev_src = get_paint_color_source(context)
+        c1 = tuple(prev_src.color) if prev_src else (1.0, 1.0, 1.0)
+        c2 = tuple(prev_src.secondary_color) if prev_src else (0.0, 0.0, 0.0)
 
-        # In Blender 4.3+ / 5.3, default brushes are managed as Brush Assets rather than bpy.data.brushes['Draw']
-        if self.blend_mode == 'BLUR':
-            if hasattr(bpy.ops.brush, "asset_activate"):
-                try:
-                    bpy.ops.brush.asset_activate(
-                        asset_library_type='ESSENTIALS',
-                        relative_asset_identifier="brushes/essentials_brushes-mesh_vertex.blend/Brush/Blur"
-                    )
-                except Exception:
-                    blur_brush = bpy.data.brushes.get('Blur')
-                    if blur_brush:
-                        vp.brush = blur_brush
-            else:
-                blur_brush = bpy.data.brushes.get('Blur')
-                if blur_brush:
-                    vp.brush = blur_brush
-        else:
-            if hasattr(bpy.ops.brush, "asset_activate"):
-                try:
-                    bpy.ops.brush.asset_activate(
-                        asset_library_type='ESSENTIALS',
-                        relative_asset_identifier="brushes/essentials_brushes-mesh_vertex.blend/Brush/Draw"
-                    )
-                except Exception:
-                    draw_brush = bpy.data.brushes.get('Draw') or bpy.data.brushes.get('Add')
-                    if draw_brush:
-                        vp.brush = draw_brush
-            else:
-                draw_brush = bpy.data.brushes.get('Draw') or bpy.data.brushes.get('Add')
-                if draw_brush:
-                    vp.brush = draw_brush
+        # Blender 4.3+: brushes are assets and Paint.brush is read-only.
+        # Only switch brushes when the brush type has to change (Draw <-> Blur);
+        # Mix / Add / Sub on a paint brush just change its blend mode.
+        want = 'BLUR' if self.blend_mode == 'BLUR' else 'DRAW'
+        if vertex_brush_type(vp.brush) != want:
+            if not activate_vertex_brush(context, want):
+                self.report(
+                    {'WARNING'},
+                    "No {0} brush found for Vertex Paint. Select one in the brush asset shelf.".format(
+                        "Blur" if want == 'BLUR' else "Paint")
+                )
+                return {'CANCELLED'}
 
-            active_brush = vp.brush
-            if active_brush:
-                if hasattr(active_brush, "vertex_tool"):
-                    try:
-                        active_brush.vertex_tool = 'DRAW'
-                    except Exception:
-                        pass
-                if hasattr(active_brush, "blend"):
-                    active_brush.blend = self.blend_mode
+        active_brush = vp.brush
+        if want == 'DRAW' and active_brush is not None and hasattr(active_brush, "blend"):
+            try:
+                active_brush.blend = self.blend_mode
+            except Exception as ex:
+                self.report({'WARNING'}, "Could not set blend mode: {0}".format(ex))
 
-        if vp.brush:
-            vp.brush.color = c1
-            vp.brush.secondary_color = c2
+        src = get_paint_color_source(context)
+        if src:
+            src.color = c1
+            src.secondary_color = c2
 
         return {'FINISHED'}
 
@@ -1211,19 +1189,21 @@ class VERTEXCOLORMASTER_OT_IsolateChannel(bpy.types.Operator):
             self.report({'ERROR'}, error)
             return {'CANCELLED'}
 
+        # clear any colors left saved from an isolate that ended without Apply / Discard
+        isolate_brush_sync(context)
+
         iso_vcol = create_color_attribute(mesh, name=iso_vcol_id, domain='CORNER', data_type='BYTE_COLOR')
         channel_idx = channel_id_to_idx(self.src_channel_id)
 
         copy_channel(mesh, vcol, iso_vcol, channel_idx, channel_idx, dst_all_channels=True, alpha_mode='FILL')
         set_active_color_attribute(mesh, iso_vcol)
 
-        vp = getattr(context.tool_settings, "vertex_paint", None)
-        brush = getattr(vp, "brush", None) if vp else None
+        brush = get_paint_color_source(context)
         if brush:
+            # kept for files / tools that still read these scene settings
             settings.brush_color = brush.color
             settings.brush_secondary_color = brush.secondary_color
-            brush.color = [settings.brush_value_isolate] * 3
-            brush.secondary_color = [settings.brush_secondary_value_isolate] * 3
+        isolate_brush_sync(context)
 
         return {'FINISHED'}
 
@@ -1258,11 +1238,7 @@ class VERTEXCOLORMASTER_OT_ApplyIsolatedChannel(bpy.types.Operator):
         if iso_vcol is None:
             return {'CANCELLED'}
 
-        vp = getattr(context.tool_settings, "vertex_paint", None)
-        brush = getattr(vp, "brush", None) if vp else None
-        if brush:
-            brush.color = settings.brush_color
-            brush.secondary_color = settings.brush_secondary_color
+        fallback = (tuple(settings.brush_color), tuple(settings.brush_secondary_color))
 
         vcol_info = get_isolated_channel_ids(iso_vcol)
         target_name = vcol_info[0]
@@ -1272,6 +1248,7 @@ class VERTEXCOLORMASTER_OT_ApplyIsolatedChannel(bpy.types.Operator):
             remove_color_attribute(mesh, iso_vcol)
             if attrs and target_name in attrs:
                 set_active_color_attribute(mesh, attrs[target_name])
+            isolate_brush_sync(context, *fallback)
             return {'FINISHED'}
 
         if not attrs or target_name not in attrs:
@@ -1283,6 +1260,7 @@ class VERTEXCOLORMASTER_OT_ApplyIsolatedChannel(bpy.types.Operator):
         copy_channel(mesh, iso_vcol, vcol, 0, channel_idx)
         set_active_color_attribute(mesh, vcol)
         remove_color_attribute(mesh, iso_vcol)
+        isolate_brush_sync(context, *fallback)
 
         return {'FINISHED'}
 
@@ -1299,8 +1277,7 @@ class VERTEXCOLORMASTER_OT_FlipBrushColors(bpy.types.Operator):
         return obj is not None and obj.mode == "VERTEX_PAINT"
 
     def execute(self, context):
-        vp = getattr(context.tool_settings, "vertex_paint", None)
-        brush = getattr(vp, "brush", None) if vp else None
+        brush = get_paint_color_source(context)
         if brush is None:
             return {'CANCELLED'}
 

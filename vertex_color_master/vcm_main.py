@@ -24,7 +24,7 @@ from bpy.props import (
 )
 from mathutils import Color
 from .vcm_globals import *
-from .vcm_helpers import get_color_attributes
+from .vcm_helpers import get_color_attributes, get_paint_color_source
 
 
 class VertexColorMasterProperties(bpy.types.PropertyGroup):
@@ -33,8 +33,7 @@ class VertexColorMasterProperties(bpy.types.PropertyGroup):
         if self.use_grayscale or not self.match_brush_to_active_channels:
             return None
 
-        vp = getattr(context.tool_settings, "vertex_paint", None)
-        brush = getattr(vp, "brush", None) if vp else None
+        brush = get_paint_color_source(context)
         if brush is None:
             return None
 
@@ -51,8 +50,7 @@ class VertexColorMasterProperties(bpy.types.PropertyGroup):
         return None
 
     def update_brush_value_isolate(self, context):
-        vp = getattr(context.tool_settings, "vertex_paint", None)
-        brush = getattr(vp, "brush", None) if vp else None
+        brush = get_paint_color_source(context)
         if brush is None:
             return None
 
@@ -63,8 +61,7 @@ class VertexColorMasterProperties(bpy.types.PropertyGroup):
         return None
 
     def toggle_grayscale(self, context):
-        vp = getattr(context.tool_settings, "vertex_paint", None)
-        brush = getattr(vp, "brush", None) if vp else None
+        brush = get_paint_color_source(context)
         if brush is None:
             return None
 
@@ -188,3 +185,14 @@ class VertexColorMasterProperties(bpy.types.PropertyGroup):
         items=channel_blend_mode_items,
         description="Channel blending operation.",
     )
+
+
+class VertexColorMasterIsolateBrush(bpy.types.PropertyGroup):
+    """
+    Brush colors saved while a channel is isolated.
+    Stored on the Window Manager because it is not part of undo: after Ctrl+Z / Redo
+    the original colors are still known and the brush can follow the mesh state.
+    """
+    saved: BoolProperty(default=False)
+    color: FloatVectorProperty(subtype='COLOR', size=3, min=0.0, max=1.0, default=(1.0, 1.0, 1.0))
+    secondary_color: FloatVectorProperty(subtype='COLOR', size=3, min=0.0, max=1.0, default=(0.0, 0.0, 0.0))

@@ -23,6 +23,7 @@ from .vcm_helpers import (
     get_active_color_attribute,
     get_isolated_channel_ids,
     get_layer_info,
+    get_paint_color_source,
 )
 
 
@@ -167,9 +168,10 @@ def draw_brush_settings(context, layout, obj, settings, mode='STANDARD', pie=Fal
         row = col.row(align=False)
         row.operator('paint.vertex_color_set', text="Fill With Value")
     else:
+        color_src = get_paint_color_source(context) or brush
         row = col.row(align=True)
-        row.prop(brush, 'color', text="")
-        row.prop(brush, 'secondary_color', text="")
+        row.prop(color_src, 'color', text="")
+        row.prop(color_src, 'secondary_color', text="")
         row.separator()
         row.operator('vertexcolormaster.brush_colors_flip', text="", icon='FILE_REFRESH')
         row = col.row(align=False)

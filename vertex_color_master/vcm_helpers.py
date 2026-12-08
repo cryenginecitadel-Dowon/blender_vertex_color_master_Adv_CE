@@ -120,6 +120,172 @@ def ensure_corner_domain_for_paint(mesh, attr):
 
 
 # =====================================================================
+# Brush color (Blender 5.x: Unified Color per paint mode)
+# =====================================================================
+
+def get_unified_paint_settings(context):
+    """
+    Unified paint settings for Vertex Paint.
+    Blender 5.0+: per mode (tool_settings.vertex_paint.unified_paint_settings).
+    Older: scene wide (tool_settings.unified_paint_settings).
+    """
+    ts = context.tool_settings
+    vp = getattr(ts, "vertex_paint", None)
+    ups = getattr(vp, "unified_paint_settings", None) if vp else None
+    if ups is None:
+        ups = getattr(ts, "unified_paint_settings", None)
+    return ups
+
+
+def get_paint_color_source(context):
+    """
+    The data block whose .color / .secondary_color are actually used for painting:
+    the unified settings when 'Unified Color' is on, otherwise the active brush.
+    Where the toggle lives depends on the Blender version (brush in 5.3+,
+    unified settings before). None if neither exists.
+    """
+    ups = get_unified_paint_settings(context)
+    vp = getattr(context.tool_settings, "vertex_paint", None)
+    brush = getattr(vp, "brush", None) if vp else None
+
+    # Blender 5.3+: the 'Use Unified Color' toggle lives on each brush.
+    if brush is not None and hasattr(brush, "use_unified_color"):
+        return ups if (brush.use_unified_color and ups is not None) else brush
+
+    # Blender 5.0 - 5.2 (per mode) and older (scene wide): toggle on the unified settings.
+    if ups is not None and getattr(ups, "use_unified_color", False):
+        return ups
+    return brush
+
+
+# =====================================================================
+# Vertex Paint brush switching (Blender 4.3+ brush assets)
+# =====================================================================
+
+def vertex_brush_type(brush):
+    """'DRAW' / 'BLUR' / 'AVERAGE' / 'SMEAR' (property renamed in Blender 4.3)."""
+    if brush is None:
+        return None
+    for attr in ("vertex_brush_type", "vertex_tool"):
+        if hasattr(brush, attr):
+            return getattr(brush, attr)
+    return None
+
+
+_ESSENTIALS_VERTEX_FILE = "essentials_brushes-mesh_vertex.blend"
+
+
+def essentials_vertex_brush_names():
+    """Brush names inside Blender's bundled Vertex Paint essentials file (names only, nothing is loaded)."""
+    import os
+    try:
+        path = os.path.join(bpy.utils.system_resource('DATAFILES'), "assets", "brushes", _ESSENTIALS_VERTEX_FILE)
+        if not os.path.exists(path):
+            return []
+        with bpy.data.libraries.load(path, assets_only=True) as (data_from, _data_to):
+            return list(data_from.brushes)
+    except Exception:
+        return []
+
+
+def activate_vertex_brush(context, kind):
+    """
+    Make a Vertex Paint brush of the given type ('DRAW' or 'BLUR') active.
+    Blender 4.3+: brushes are assets and Paint.brush is read-only, so they are
+    activated with brush.asset_activate. The essentials file is searched by name
+    and the result is verified, because brush names differ between versions.
+    Returns True on success.
+    """
+    vp = getattr(context.tool_settings, "vertex_paint", None)
+    if vp is None:
+        return False
+
+    def ok():
+        return vertex_brush_type(vp.brush) == kind
+
+    if hasattr(bpy.ops.brush, "asset_activate"):
+        names = essentials_vertex_brush_names()
+        preferred = {
+            'DRAW': ["Paint Soft", "Paint Hard", "Paint", "Draw"],
+            'BLUR': ["Blur"],
+        }[kind]
+        keyword = "blur" if kind == 'BLUR' else "paint"
+        candidates = [n for n in preferred if n in names]
+        candidates += [n for n in names if keyword in n.lower() and n not in candidates]
+        for name in candidates:
+            try:
+                bpy.ops.brush.asset_activate(
+                    asset_library_type='ESSENTIALS',
+                    relative_asset_identifier="brushes/{0}/Brush/{1}".format(_ESSENTIALS_VERTEX_FILE, name),
+                )
+            except Exception:
+                continue
+            if ok():
+                return True
+        # brushes stored in the current file
+        for b in bpy.data.brushes:
+            if getattr(b, "use_paint_vertex", False) and vertex_brush_type(b) == kind:
+                try:
+                    bpy.ops.brush.asset_activate(
+                        asset_library_type='LOCAL',
+                        relative_asset_identifier="Brush/{0}".format(b.name),
+                    )
+                except Exception:
+                    continue
+                if ok():
+                    return True
+        return ok()
+
+    # Blender before 4.3: Paint.brush is writable
+    for b in bpy.data.brushes:
+        if getattr(b, "use_paint_vertex", False) and vertex_brush_type(b) == kind:
+            try:
+                vp.brush = b
+                return True
+            except Exception:
+                pass
+    return ok()
+
+
+def isolate_brush_sync(context, fallback_color=None, fallback_secondary=None):
+    """
+    Make the paint colors follow the isolate state of the active mesh:
+      - mesh isolated, colors not saved yet -> save colors, switch to grayscale
+      - mesh not isolated, colors saved      -> restore saved colors
+    Only acts on these transitions, so it is safe to call any time
+    (operators, undo / redo handlers).
+    """
+    obj = getattr(context, "active_object", None)
+    wm = getattr(context, "window_manager", None)
+    if obj is None or obj.type != 'MESH' or wm is None:
+        return
+    store = getattr(wm, "vcm_isolate_brush", None)
+    src = get_paint_color_source(context)
+    if store is None or src is None:
+        return
+
+    isolated = get_isolated_channel_ids(get_active_color_attribute(obj.data)) is not None
+    if isolated and not store.saved:
+        store.color = tuple(src.color)
+        store.secondary_color = tuple(src.secondary_color)
+        store.saved = True
+        settings = context.scene.vertex_color_master_settings
+        v1 = settings.brush_value_isolate
+        v2 = settings.brush_secondary_value_isolate
+        src.color = (v1, v1, v1)
+        src.secondary_color = (v2, v2, v2)
+    elif not isolated:
+        if store.saved:
+            src.color = tuple(store.color)
+            src.secondary_color = tuple(store.secondary_color)
+            store.saved = False
+        elif fallback_color is not None:
+            # colors saved by an older version / before a file reload
+            src.color = tuple(fallback_color)
+            src.secondary_color = tuple(fallback_secondary)
+
+
+# =====================================================================
 # Core Math & Channel Utilities
 # =====================================================================
 
