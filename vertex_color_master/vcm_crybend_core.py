@@ -45,7 +45,9 @@ class BendParams:
         self.r_base_fade = 0.1           # fade red to 0 near the leaf base (0..1 of leaf length)
         self.r_tip = 0.1                 # leaf tip counts as edge over this length (0..1)
         self.r_bins = 12                 # slices along the leaf used to measure local width
-        self.r_mode = 'BOUNDARY'         # 'BOUNDARY' (open mesh border = 1) | 'WIDTH' (slice width only)
+        self.r_mode = 'AUTO'             # 'AUTO' | 'BOUNDARY' (open mesh border = 1) | 'WIDTH' (slice width only)
+        self.split_ratio = 1.6           # AUTO: border length / outline length above this = split leaf
+        self.min_interior = 0.15         # AUTO: fewer interior vertices than this fraction = split leaf
 
         # green - phase
         self.g_min = 0.0
@@ -171,6 +173,48 @@ def point_segment_distance(pts, a, b, chunk=2048):
         d = np.sqrt(((P - proj) ** 2).sum(axis=2))
         out[i:i + chunk] = d.min(axis=1)
     return out
+
+
+def convex_hull_perimeter(pts):
+    """Perimeter of the 2D convex hull (monotone chain)."""
+    P = np.unique(np.round(pts, 9), axis=0)
+    if len(P) < 3:
+        return 0.0
+    P = P[np.lexsort((P[:, 1], P[:, 0]))].tolist()
+
+    def cross(o, a, b):
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+    lower, upper = [], []
+    for q in P:
+        while len(lower) >= 2 and cross(lower[-2], lower[-1], q) <= 0:
+            lower.pop()
+        lower.append(q)
+    for q in reversed(P):
+        while len(upper) >= 2 and cross(upper[-2], upper[-1], q) <= 0:
+            upper.pop()
+        upper.append(q)
+    hull = np.array(lower[:-1] + upper[:-1])
+    return float(np.linalg.norm(np.roll(hull, -1, axis=0) - hull, axis=1).sum())
+
+
+def is_split_leaf(pts2, seg_a, seg_b, loop_verts, border_verts, split_ratio, min_interior):
+    """
+    Split (slit / pinnate) leaf detection:
+      - open border much longer than the leaf outline (slits), or
+      - almost no vertices inside the leaf (thin strips).
+    """
+    uniq = np.unique(loop_verts)
+    if len(uniq) == 0:
+        return False
+    interior = 1.0 - float(np.isin(uniq, border_verts).sum()) / len(uniq)
+    if interior < min_interior:
+        return True
+    hull = convex_hull_perimeter(pts2)
+    if hull <= 1e-12:
+        return False
+    border_len = float(np.linalg.norm(seg_b - seg_a, axis=1).sum())
+    return border_len / hull > split_ratio
 
 
 # ---------------------------------------------------------------------
@@ -303,8 +347,11 @@ def compute_detail_bending(co, loop_vert, poly_start, poly_total, uvs, params,
             loop_vert, poly_start, poly_total, uvs if use_uv else None)
     loop_island = island_of_poly[loop_poly]
 
-    segs = build_boundary_segments(loop_vert, poly_start, poly_total) if p.r_mode == 'BOUNDARY' else None
+    segs = build_boundary_segments(loop_vert, poly_start, poly_total) if p.r_mode in ('BOUNDARY', 'AUTO') else None
     seg_island = loop_island[segs[:, 0]] if segs is not None and len(segs) else None
+    border_verts = np.unique(loop_vert[segs.ravel()]) if seg_island is not None else np.zeros(0, dtype=np.int64)
+    n_split = 0
+    n_border = 0
 
     pos = co[loop_vert]
     root = np.asarray(p.root, dtype=np.float64)
@@ -352,7 +399,7 @@ def compute_detail_bending(co, loop_vert, poly_start, poly_total, uvs, params,
         leaf_t[L] = t
 
         e = None
-        if p.r_mode == 'BOUNDARY' and seg_island is not None:
+        if p.r_mode in ('BOUNDARY', 'AUTO') and seg_island is not None:
             S = np.nonzero(seg_island == k)[0]
             if len(S):
                 if use_uv:
@@ -362,6 +409,12 @@ def compute_detail_bending(co, loop_vert, poly_start, poly_total, uvs, params,
                     loc = {int(l): i for i, l in enumerate(L)}
                     a = pts2[[loc[int(x)] for x in segs[S, 0]]]
                     b2 = pts2[[loc[int(x)] for x in segs[S, 1]]]
+                if p.r_mode == 'AUTO' and is_split_leaf(
+                        pts2, a, b2, loop_vert[L], border_verts, p.split_ratio, p.min_interior):
+                    S = []
+                    n_split += 1
+            if len(S):
+                n_border += 1
                 d_edge = point_segment_distance(pts2, a, b2)
                 d_mid, _hw = midrib_frame(t, w, p.r_bins)
                 tot = d_mid + d_edge
@@ -392,4 +445,5 @@ def compute_detail_bending(co, loop_vert, poly_start, poly_total, uvs, params,
     bt = bt ** max(p.b_gamma, 1e-3)
     b = p.b_min + bt * (p.b_max - p.b_min)
 
-    return {'r': r, 'g': g, 'b': b, 'islands': island_count}
+    return {'r': r, 'g': g, 'b': b, 'islands': island_count,
+            'split_leaves': n_split, 'border_leaves': n_border}
