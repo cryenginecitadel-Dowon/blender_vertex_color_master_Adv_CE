@@ -15,8 +15,6 @@
 #  All rights reserved.
 #  ***** GPL LICENSE BLOCK *****
 
-# <pep8 compliant>
-
 import bpy
 import bmesh
 import random
@@ -24,7 +22,110 @@ from math import fmod
 from mathutils import Color, Vector
 from .vcm_globals import *
 
+
+# =====================================================================
+# Blender 4.x / 5.3 Color Attribute Compatibility Layer
+# =====================================================================
+
+def get_color_attributes(mesh):
+    """Return mesh color_attributes collection (replaces deprecated mesh.vertex_colors)."""
+    return getattr(mesh, "color_attributes", None)
+
+
+def get_active_color_attribute(mesh):
+    """Return the active color attribute, falling back to render color or first available."""
+    attrs = get_color_attributes(mesh)
+    if not attrs or len(attrs) == 0:
+        return None
+    if attrs.active_color is not None:
+        return attrs.active_color
+    if getattr(attrs, "active", None) is not None:
+        return attrs.active
+    return attrs[0]
+
+
+def set_active_color_attribute(mesh, attr):
+    """Set active color attribute safely in Blender 4.x/5.3."""
+    attrs = get_color_attributes(mesh)
+    if not attrs or attr is None:
+        return
+    attrs.active_color = attr
+    try:
+        attrs.active = attr
+    except Exception:
+        pass
+
+
+def create_color_attribute(mesh, name="Attribute", domain='CORNER', data_type='BYTE_COLOR'):
+    """Create a new color attribute compatible with Vertex Paint (CORNER domain)."""
+    attrs = get_color_attributes(mesh)
+    if attrs is None:
+        return None
+    attr = attrs.new(name=name, type=data_type, domain=domain)
+    set_active_color_attribute(mesh, attr)
+    return attr
+
+
+def remove_color_attribute(mesh, attr):
+    """Safely remove a color attribute."""
+    attrs = get_color_attributes(mesh)
+    if attrs and attr is not None:
+        attrs.remove(attr)
+
+
+def iter_attr_loop_indices(mesh, attr, loop_index, loop):
+    """Map loop_index to attribute data index depending on domain (CORNER vs POINT)."""
+    if attr.domain == 'POINT':
+        return loop.vertex_index
+    return loop_index
+
+
+def get_attr_color(attr, idx):
+    """Read RGBA tuple/list from color attribute item."""
+    c = attr.data[idx].color
+    if len(c) >= 4:
+        return [c[0], c[1], c[2], c[3]]
+    return [c[0], c[1], c[2], 1.0]
+
+
+def set_attr_color(attr, idx, rgba):
+    """Write RGBA values back to color attribute item."""
+    c = attr.data[idx].color
+    if len(c) >= 4:
+        attr.data[idx].color = (rgba[0], rgba[1], rgba[2], rgba[3])
+    else:
+        attr.data[idx].color = (rgba[0], rgba[1], rgba[2])
+
+
+def ensure_corner_domain_for_paint(mesh, attr):
+    """
+    Vertex Paint and bmesh.loops.layers.color require CORNER (Face Corner) domain.
+    If an attribute is on POINT domain, convert/duplicate it to CORNER or handle safely.
+    """
+    if attr is None:
+        return None
+    if attr.domain == 'CORNER':
+        return attr
+    # Convert POINT color attribute to CORNER so Vertex Paint & loop operations work seamlessly
+    attrs = get_color_attributes(mesh)
+    temp_name = attr.name
+    point_colors = [get_attr_color(attr, i) for i in range(len(attr.data))]
+    data_type = attr.data_type if attr.data_type in {'BYTE_COLOR', 'FLOAT_COLOR'} else 'BYTE_COLOR'
+    attrs.remove(attr)
+    new_attr = attrs.new(name=temp_name, type=data_type, domain='CORNER')
+    for loop_idx, loop in enumerate(mesh.loops):
+        set_attr_color(new_attr, loop_idx, point_colors[loop.vertex_index])
+    set_active_color_attribute(mesh, new_attr)
+    return new_attr
+
+
+# =====================================================================
+# Core Math & Channel Utilities
+# =====================================================================
+
 def posterize(value, steps):
+    if steps <= 0:
+        return value
     return round(value * steps) / steps
 
 
@@ -36,32 +137,32 @@ def remap(value, min0, max0, min1, max1):
     return ((value - min0) * r1) / r0 + min1
 
 
-def channel_id_to_idx(id):
-    if id == red_id:
+def channel_id_to_idx(cid):
+    if cid == red_id:
         return 0
-    if id == green_id:
+    if cid == green_id:
         return 1
-    if id == blue_id:
+    if cid == blue_id:
         return 2
-    if id == alpha_id:
+    if cid == alpha_id:
         return 3
-    # default to red
     return 0
 
 
 def get_active_channel_mask(active_channels):
-    rgba_mask = [True if cid in active_channels else False for cid in valid_channel_ids]
-    return rgba_mask
+    return [True if cid in active_channels else False for cid in valid_channel_ids]
 
 
 def get_isolated_channel_ids(vcol):
+    if vcol is None:
+        return None
     vcol_id = vcol.name
     prefix = isolate_mode_name_prefix
     prefix_len = len(prefix)
 
     if vcol_id.startswith(prefix) and len(vcol_id) > prefix_len + 3:
-        iso_vcol_id = vcol_id[prefix_len + 3:] # get vcol id from end of string
-        iso_channel_id = vcol_id[prefix_len + 1] # get channel id
+        iso_vcol_id = vcol_id[prefix_len + 3:]
+        iso_channel_id = vcol_id[prefix_len + 1]
         if iso_channel_id in valid_channel_ids:
             return [iso_vcol_id, iso_channel_id]
 
@@ -69,472 +170,413 @@ def get_isolated_channel_ids(vcol):
 
 
 def rgb_to_luminosity(color):
-    # Y = 0.299 R + 0.587 G + 0.114 B
     return color[0] * 0.299 + color[1] * 0.587 + color[2] * 0.114
 
 
 def convert_rgb_to_luminosity(mesh, src_vcol, dst_vcol, dst_channel_idx, dst_all_channels=False):
     if dst_all_channels:
         for loop_index, loop in enumerate(mesh.loops):
-            c = src_vcol.data[loop_index].color
-            luminosity = rgb_to_luminosity(c)
-            c[0] = luminosity # assigning this way will preserve alpha
-            c[1] = luminosity
-            c[2] = luminosity
-            dst_vcol.data[loop_index].color = c
+            s_idx = iter_attr_loop_indices(mesh, src_vcol, loop_index, loop)
+            d_idx = iter_attr_loop_indices(mesh, dst_vcol, loop_index, loop)
+            c = get_attr_color(src_vcol, s_idx)
+            lum = rgb_to_luminosity(c)
+            dst_c = get_attr_color(dst_vcol, d_idx)
+            dst_c[0] = lum
+            dst_c[1] = lum
+            dst_c[2] = lum
+            set_attr_color(dst_vcol, d_idx, dst_c)
     else:
         for loop_index, loop in enumerate(mesh.loops):
-            luminosity = rgb_to_luminosity(src_vcol.data[loop_index].color)
-            dst_vcol.data[loop_index].color[dst_channel_idx] = luminosity
+            s_idx = iter_attr_loop_indices(mesh, src_vcol, loop_index, loop)
+            d_idx = iter_attr_loop_indices(mesh, dst_vcol, loop_index, loop)
+            lum = rgb_to_luminosity(get_attr_color(src_vcol, s_idx))
+            dst_c = get_attr_color(dst_vcol, d_idx)
+            dst_c[dst_channel_idx] = lum
+            set_attr_color(dst_vcol, d_idx, dst_c)
+    mesh.update()
 
 
-# alpha_mode
-# 'OVERWRITE' - replace with copied channel value
-# 'PRESERVE' - keep existing alpha value
-# 'FILL' - fill alpha with 1.0
 def copy_channel(mesh, src_vcol, dst_vcol, src_channel_idx, dst_channel_idx, swap=False,
                  dst_all_channels=False, alpha_mode='PRESERVE'):
     if dst_all_channels:
-        color_size = len(src_vcol.data[0].color) if len(src_vcol.data) > 0 else 3
-        if alpha_mode == 'OVERWRITE' or color_size < 4:
-            for loop_index, loop in enumerate(mesh.loops):
-                src_val = src_vcol.data[loop_index].color[src_channel_idx]
-                dst_vcol.data[loop_index].color = [src_val] * color_size
-        elif alpha_mode == 'FILL':
-            for loop_index, loop in enumerate(mesh.loops):
-                src_val = src_vcol.data[loop_index].color[src_channel_idx]
-                dst_vcol.data[loop_index].color = [src_val, src_val, src_val, 1.0]
-        else: # default to preserve
-            for loop_index, loop in enumerate(mesh.loops):
-                c = src_vcol.data[loop_index].color
-                src_val = c[src_channel_idx]
-                c[0] = src_val
-                c[1] = src_val
-                c[2] = src_val
-                dst_vcol.data[loop_index].color = c
+        for loop_index, loop in enumerate(mesh.loops):
+            s_idx = iter_attr_loop_indices(mesh, src_vcol, loop_index, loop)
+            d_idx = iter_attr_loop_indices(mesh, dst_vcol, loop_index, loop)
+            src_c = get_attr_color(src_vcol, s_idx)
+            src_val = src_c[src_channel_idx]
+            if alpha_mode == 'OVERWRITE':
+                set_attr_color(dst_vcol, d_idx, [src_val, src_val, src_val, src_val])
+            elif alpha_mode == 'FILL':
+                set_attr_color(dst_vcol, d_idx, [src_val, src_val, src_val, 1.0])
+            else:
+                dst_c = get_attr_color(dst_vcol, d_idx)
+                dst_c[0] = src_val
+                dst_c[1] = src_val
+                dst_c[2] = src_val
+                set_attr_color(dst_vcol, d_idx, dst_c)
     else:
         if swap:
             for loop_index, loop in enumerate(mesh.loops):
-                src_val = src_vcol.data[loop_index].color[src_channel_idx]
-                dst_val = dst_vcol.data[loop_index].color[dst_channel_idx]
-                dst_vcol.data[loop_index].color[dst_channel_idx] = src_val
-                src_vcol.data[loop_index].color[src_channel_idx] = dst_val
+                s_idx = iter_attr_loop_indices(mesh, src_vcol, loop_index, loop)
+                d_idx = iter_attr_loop_indices(mesh, dst_vcol, loop_index, loop)
+                src_c = get_attr_color(src_vcol, s_idx)
+                dst_c = get_attr_color(dst_vcol, d_idx)
+                src_val = src_c[src_channel_idx]
+                dst_val = dst_c[dst_channel_idx]
+                if src_vcol == dst_vcol and s_idx == d_idx:
+                    src_c[dst_channel_idx] = src_val
+                    src_c[src_channel_idx] = dst_val
+                    set_attr_color(src_vcol, s_idx, src_c)
+                else:
+                    dst_c[dst_channel_idx] = src_val
+                    src_c[src_channel_idx] = dst_val
+                    set_attr_color(dst_vcol, d_idx, dst_c)
+                    set_attr_color(src_vcol, s_idx, src_c)
         else:
             for loop_index, loop in enumerate(mesh.loops):
-                dst_vcol.data[loop_index].color[dst_channel_idx] = src_vcol.data[loop_index].color[src_channel_idx]
+                s_idx = iter_attr_loop_indices(mesh, src_vcol, loop_index, loop)
+                d_idx = iter_attr_loop_indices(mesh, dst_vcol, loop_index, loop)
+                src_val = get_attr_color(src_vcol, s_idx)[src_channel_idx]
+                dst_c = get_attr_color(dst_vcol, d_idx)
+                dst_c[dst_channel_idx] = src_val
+                set_attr_color(dst_vcol, d_idx, dst_c)
 
     mesh.update()
 
 
 def blend_channels(mesh, src_vcol, dst_vcol, src_channel_idx, dst_channel_idx, result_channel_idx, operation='ADD'):
-    if operation == 'ADD':
-        for loop_index, loop in enumerate(mesh.loops):
-            val = src_vcol.data[loop_index].color[src_channel_idx] + dst_vcol.data[loop_index].color[dst_channel_idx]
-            dst_vcol.data[loop_index].color[result_channel_idx] = max(0.0, min(val, 1.0))  # clamp
-    elif operation == 'SUB':
-        for loop_index, loop in enumerate(mesh.loops):
-            val = src_vcol.data[loop_index].color[src_channel_idx] - dst_vcol.data[loop_index].color[dst_channel_idx]
-            dst_vcol.data[loop_index].color[result_channel_idx] = max(0.0, min(val, 1.0))  # clamp
-    elif operation == 'MUL':
-        for loop_index, loop in enumerate(mesh.loops):
-            val = src_vcol.data[loop_index].color[src_channel_idx] * dst_vcol.data[loop_index].color[dst_channel_idx]
-            dst_vcol.data[loop_index].color[result_channel_idx] = val
-    elif operation == 'DIV':
-        for loop_index, loop in enumerate(mesh.loops):
-            src = src_vcol.data[loop_index].color[src_channel_idx]
-            dst = dst_vcol.data[loop_index].color[dst_channel_idx]
+    for loop_index, loop in enumerate(mesh.loops):
+        s_idx = iter_attr_loop_indices(mesh, src_vcol, loop_index, loop)
+        d_idx = iter_attr_loop_indices(mesh, dst_vcol, loop_index, loop)
+        src = get_attr_color(src_vcol, s_idx)[src_channel_idx]
+        dst_c = get_attr_color(dst_vcol, d_idx)
+        dst = dst_c[dst_channel_idx]
+
+        if operation == 'ADD':
+            val = max(0.0, min(src + dst, 1.0))
+        elif operation == 'SUB':
+            val = max(0.0, min(src - dst, 1.0))
+        elif operation == 'MUL':
+            val = src * dst
+        elif operation == 'DIV':
             val = 0.0 if src == 0.0 else 1.0 if dst == 0.0 else src / dst
-            dst_vcol.data[loop_index].color[result_channel_idx] = val
-    elif operation == 'LIGHTEN':
-        for loop_index, loop in enumerate(mesh.loops):
-            src = src_vcol.data[loop_index].color[src_channel_idx]
-            dst = dst_vcol.data[loop_index].color[dst_channel_idx]
-            dst_vcol.data[loop_index].color[result_channel_idx] = src if src > dst else dst
-    elif operation == 'DARKEN':
-        for loop_index, loop in enumerate(mesh.loops):
-            src = src_vcol.data[loop_index].color[src_channel_idx]
-            dst = dst_vcol.data[loop_index].color[dst_channel_idx]
-            dst_vcol.data[loop_index].color[result_channel_idx] = src if src < dst else dst
-    elif operation == 'MIX':
-        for loop_index, loop in enumerate(mesh.loops):
-            dst_vcol.data[loop_index].color[result_channel_idx] = src_vcol.data[loop_index].color[src_channel_idx]
-    else:
-        return
+        elif operation == 'LIGHTEN':
+            val = src if src > dst else dst
+        elif operation == 'DARKEN':
+            val = src if src < dst else dst
+        elif operation == 'MIX':
+            val = src
+        else:
+            return
+
+        dst_c[result_channel_idx] = val
+        set_attr_color(dst_vcol, d_idx, dst_c)
 
     mesh.update()
 
 
 def uvs_to_color(mesh, src_uv, dst_vcol, dst_u_idx=0, dst_v_idx=1):
-    # by default copy u->r and v->g
-    # uv range is -inf, inf so use fmod to remap to 0-1
     for loop_index, loop in enumerate(mesh.loops):
-        c = dst_vcol.data[loop_index].color
+        d_idx = iter_attr_loop_indices(mesh, dst_vcol, loop_index, loop)
+        c = get_attr_color(dst_vcol, d_idx)
         uv = src_uv.data[loop_index].uv
         u = fmod(uv[0], 1.0)
         v = fmod(uv[1], 1.0)
         c[dst_u_idx] = u + 1.0 if u < 0 else u
         c[dst_v_idx] = v + 1.0 if v < 0 else v
-        dst_vcol.data[loop_index].color = c
+        set_attr_color(dst_vcol, d_idx, c)
 
     mesh.update()
 
 
 def color_to_uvs(mesh, src_vcol, dst_uv, src_u_idx=0, src_v_idx=1):
-    # by default copy r->u and g->v
     for loop_index, loop in enumerate(mesh.loops):
-        c = src_vcol.data[loop_index].color
-        uv = [c[src_u_idx], c[src_v_idx]]
-        dst_uv.data[loop_index].uv = uv
+        s_idx = iter_attr_loop_indices(mesh, src_vcol, loop_index, loop)
+        c = get_attr_color(src_vcol, s_idx)
+        dst_uv.data[loop_index].uv = [c[src_u_idx], c[src_v_idx]]
 
     mesh.update()
 
 
 def get_custom_normals(obj):
-    # Not entirely sure why this works and [loop.normal for loop in obj.data.loops] doesn't work...
-    # note that these normals are in world space... seems to be a huge pain to get tangent space normals
-    normals = [loop.normal for loop in [obj.data.calc_normals_split(), obj][1].data.loops]
-
-    return normals
+    """Blender 4.1+ / 5.3 compatible loop normals retrieval (calc_normals_split was removed in 4.1)."""
+    mesh = obj.data
+    if hasattr(mesh, "calc_normals_split"):
+        mesh.calc_normals_split()
+    if hasattr(mesh, "corner_normals"):
+        return [cn.vector.copy() for cn in mesh.corner_normals]
+    return [loop.normal.copy() for loop in mesh.loops]
 
 
 def normals_to_color(mesh, normals, dst_vcol):
-    # copy normal xyz to color rgb
     for loop_index, loop in enumerate(mesh.loops):
-        c = dst_vcol.data[loop_index].color
+        d_idx = iter_attr_loop_indices(mesh, dst_vcol, loop_index, loop)
+        c = get_attr_color(dst_vcol, d_idx)
         n = normals[loop_index]
-        # remap to values that can be displayed
         c[0] = remap(n[0], -1.0, 1.0, 0.0, 1.0)
         c[1] = remap(n[1], -1.0, 1.0, 0.0, 1.0)
         c[2] = remap(n[2], -1.0, 1.0, 0.0, 1.0)
-        dst_vcol.data[loop_index].color = c
+        set_attr_color(dst_vcol, d_idx, c)
 
     mesh.update()
 
 
 def color_to_normals(mesh, src_vcol):
-    # ensure the mesh has empty split normals
-    if not mesh.has_custom_normals:
+    """Blender 4.1+ / 5.3 compatible custom split normals assignment."""
+    if hasattr(mesh, "create_normals_split") and not mesh.has_custom_normals:
         mesh.create_normals_split()
+    if hasattr(mesh, "use_auto_smooth"):
         mesh.use_auto_smooth = True
 
-    # create a structure that matches the required input of the normals_split_custom_set function
-    clnors = [Vector()] * len(mesh.loops)
+    clnors = [Vector((0.0, 0.0, 1.0))] * len(mesh.loops)
 
     for loop_index, loop in enumerate(mesh.loops):
-        c = src_vcol.data[loop_index].color
-        # remap color to normal range
+        s_idx = iter_attr_loop_indices(mesh, src_vcol, loop_index, loop)
+        c = get_attr_color(src_vcol, s_idx)
         n = Vector([remap(channel, 0.0, 1.0, -1.0, 1.0) for channel in c[0:3]])
-        n.normalize()
-        clnors[loop_index] = n   
+        if n.length > 0.0:
+            n.normalize()
+        else:
+            n = Vector((0.0, 0.0, 1.0))
+        clnors[loop_index] = n
 
-    mesh.normals_split_custom_set(clnors)   
-    mesh.update()  
+    mesh.normals_split_custom_set(clnors)
+    mesh.update()
 
 
 def weights_to_color(mesh, src_vgroup_idx, dst_vcol, dst_channel_idx, all_channels=False):
     vertex_weights = [0.0] * len(mesh.vertices)
 
-    # build list of weights for vertex indices
     for i, vert in enumerate(mesh.vertices):
         for group in vert.groups:
             if group.group == src_vgroup_idx:
                 vertex_weights[i] = group.weight
                 break
 
-    # copy weights to channel of dst color layer
-    if not all_channels:
-        for loop_index, loop in enumerate(mesh.loops):
-            weight = vertex_weights[loop.vertex_index]
-            dst_vcol.data[loop_index].color[dst_channel_idx] = weight
-    else:
-        for loop_index, loop in enumerate(mesh.loops):
-            weight = vertex_weights[loop.vertex_index]
-            dst_vcol.data[loop_index].color[:3] = [weight]*3
+    for loop_index, loop in enumerate(mesh.loops):
+        d_idx = iter_attr_loop_indices(mesh, dst_vcol, loop_index, loop)
+        weight = vertex_weights[loop.vertex_index]
+        c = get_attr_color(dst_vcol, d_idx)
+        if not all_channels:
+            c[dst_channel_idx] = weight
+        else:
+            c[0] = weight
+            c[1] = weight
+            c[2] = weight
+        set_attr_color(dst_vcol, d_idx, c)
 
     mesh.update()
 
 
 def color_to_weights(obj, src_vcol, src_channel_idx, dst_vgroup_idx):
     mesh = obj.data
-
-    # build 2d array containing sum of color channel value, number of values
-    # used to calculate average for vertex when setting weights
-    vertex_values = [[0.0, 0] for i in range(0, len(mesh.vertices))]
+    vertex_values = [[0.0, 0] for _ in range(len(mesh.vertices))]
 
     for loop_index, loop in enumerate(mesh.loops):
+        s_idx = iter_attr_loop_indices(mesh, src_vcol, loop_index, loop)
         vi = loop.vertex_index
-        vertex_values[vi][0] += src_vcol.data[loop_index].color[src_channel_idx]
+        vertex_values[vi][0] += get_attr_color(src_vcol, s_idx)[src_channel_idx]
         vertex_values[vi][1] += 1
 
-    # replace weights of the destination group
     group = obj.vertex_groups[dst_vgroup_idx]
-    mode = 'REPLACE'
-
-    for i in range(0, len(mesh.vertices)):
+    for i in range(len(mesh.vertices)):
         cnt = vertex_values[i][1]
-        weight = 0.0 if cnt == 0.0 else vertex_values[i][0] / cnt
-        group.add([i], weight, mode)
+        weight = 0.0 if cnt == 0 else vertex_values[i][0] / cnt
+        group.add([i], weight, 'REPLACE')
 
     mesh.update()
 
 
-# no channel checking. Designed to more efficiently apply a color to mesh
-def quick_fill_selected(mesh, vcol, color):
-    vcol_data = vcol.data
+def _get_selected_loop_indices(mesh):
+    """Yield (loop_index, loop) respecting Face or Vertex paint masks."""
     if mesh.use_paint_mask:
-        selected_faces = [face for face in mesh.polygons if face.select]
-        for face in selected_faces:
-            for loop_index in face.loop_indices:
-                c = vcol_data[loop_index].color
-                c[0] = color[0]
-                c[1] = color[1]
-                c[2] = color[2]
-                vcol_data[loop_index].color = c
+        for face in mesh.polygons:
+            if face.select:
+                for loop_index in face.loop_indices:
+                    yield loop_index, mesh.loops[loop_index]
     elif mesh.use_paint_mask_vertex:
         verts = mesh.vertices
         for loop_index, loop in enumerate(mesh.loops):
             if verts[loop.vertex_index].select:
-                c = vcol_data[loop_index].color
-                c[0] = color[0]
-                c[1] = color[1]
-                c[2] = color[2]
-                vcol_data[loop_index].color = c
-    else: # mask == 'NONE'
+                yield loop_index, loop
+    else:
         for loop_index, loop in enumerate(mesh.loops):
-            c = vcol_data[loop_index].color
-            c[0] = color[0]
-            c[1] = color[1]
-            c[2] = color[2]
-            vcol_data[loop_index].color = c
+            yield loop_index, loop
+
+
+def quick_fill_selected(mesh, vcol, color):
+    for loop_index, loop in _get_selected_loop_indices(mesh):
+        d_idx = iter_attr_loop_indices(mesh, vcol, loop_index, loop)
+        c = get_attr_color(vcol, d_idx)
+        c[0] = color[0]
+        c[1] = color[1]
+        c[2] = color[2]
+        set_attr_color(vcol, d_idx, c)
+    mesh.update()
 
 
 def fill_selected(mesh, vcol, color, active_channels):
-    if mesh.use_paint_mask:
-        selected_faces = [face for face in mesh.polygons if face.select]
-        for face in selected_faces:
-            for loop_index in face.loop_indices:
-                c = vcol.data[loop_index].color
-                if red_id in active_channels:
-                    c[0] = color[0]
-                if green_id in active_channels:
-                    c[1] = color[1]
-                if blue_id in active_channels:
-                    c[2] = color[2]
-                if alpha_id in active_channels:
-                    c[3] = color[3]
-                vcol.data[loop_index].color = c
-    else:
-        vertex_mask = True if mesh.use_paint_mask_vertex else False
-        verts = mesh.vertices
+    use_r = red_id in active_channels
+    use_g = green_id in active_channels
+    use_b = blue_id in active_channels
+    use_a = alpha_id in active_channels
 
-        for loop_index, loop in enumerate(mesh.loops):
-            if not vertex_mask or verts[loop.vertex_index].select:
-                c = vcol.data[loop_index].color
-                if red_id in active_channels:
-                    c[0] = color[0]
-                if green_id in active_channels:
-                    c[1] = color[1]
-                if blue_id in active_channels:
-                    c[2] = color[2]
-                if alpha_id in active_channels:
-                    c[3] = color[3]
-                vcol.data[loop_index].color = c
-
+    for loop_index, loop in _get_selected_loop_indices(mesh):
+        d_idx = iter_attr_loop_indices(mesh, vcol, loop_index, loop)
+        c = get_attr_color(vcol, d_idx)
+        if use_r:
+            c[0] = color[0]
+        if use_g:
+            c[1] = color[1]
+        if use_b:
+            c[2] = color[2]
+        if use_a and len(color) > 3:
+            c[3] = color[3]
+        set_attr_color(vcol, d_idx, c)
     mesh.update()
 
 
 def invert_selected(mesh, vcol, active_channels):
-    if mesh.use_paint_mask:
-        selected_faces = [face for face in mesh.polygons if face.select]
-        for face in selected_faces:
-            for loop_index in face.loop_indices:
-                c = vcol.data[loop_index].color
-                if red_id in active_channels:
-                    c[0] = 1 - c[0]
-                if green_id in active_channels:
-                    c[1] = 1 - c[1]
-                if blue_id in active_channels:
-                    c[2] = 1 - c[2]
-                if alpha_id in active_channels:
-                    c[3] = 1 - c[3]
-                vcol.data[loop_index].color = c
-    else:
-        vertex_mask = True if mesh.use_paint_mask_vertex else False
-        verts = mesh.vertices
+    use_r = red_id in active_channels
+    use_g = green_id in active_channels
+    use_b = blue_id in active_channels
+    use_a = alpha_id in active_channels
 
-        for loop_index, loop in enumerate(mesh.loops):
-            if not vertex_mask or verts[loop.vertex_index].select:
-                c = vcol.data[loop_index].color
-                if red_id in active_channels:
-                    c[0] = 1 - c[0]
-                if green_id in active_channels:
-                    c[1] = 1 - c[1]
-                if blue_id in active_channels:
-                    c[2] = 1 - c[2]
-                if alpha_id in active_channels:
-                    c[3] = 1 - c[3]
-                vcol.data[loop_index].color = c
-
+    for loop_index, loop in _get_selected_loop_indices(mesh):
+        d_idx = iter_attr_loop_indices(mesh, vcol, loop_index, loop)
+        c = get_attr_color(vcol, d_idx)
+        if use_r:
+            c[0] = 1.0 - c[0]
+        if use_g:
+            c[1] = 1.0 - c[1]
+        if use_b:
+            c[2] = 1.0 - c[2]
+        if use_a:
+            c[3] = 1.0 - c[3]
+        set_attr_color(vcol, d_idx, c)
     mesh.update()
 
 
 def posterize_selected(mesh, vcol, steps, active_channels):
-    if mesh.use_paint_mask:
-        selected_faces = [face for face in mesh.polygons if face.select]
-        for face in selected_faces:
-            for loop_index in face.loop_indices:
-                c = vcol.data[loop_index].color
-                if red_id in active_channels:
-                    c[0] = posterize(c[0], steps)
-                if green_id in active_channels:
-                    c[1] = posterize(c[1], steps)
-                if blue_id in active_channels:
-                    c[2] = posterize(c[2], steps)
-                if alpha_id in active_channels:
-                    c[3] = posterize(c[3], steps)
-                vcol.data[loop_index].color = c
-    else:
-        vertex_mask = True if mesh.use_paint_mask_vertex else False
-        verts = mesh.vertices
+    use_r = red_id in active_channels
+    use_g = green_id in active_channels
+    use_b = blue_id in active_channels
+    use_a = alpha_id in active_channels
 
-        for loop_index, loop in enumerate(mesh.loops):
-            if not vertex_mask or verts[loop.vertex_index].select:
-                c = vcol.data[loop_index].color
-                if red_id in active_channels:
-                    c[0] = posterize(c[0], steps)
-                if green_id in active_channels:
-                    c[1] = posterize(c[1], steps)
-                if blue_id in active_channels:
-                    c[2] = posterize(c[2], steps)
-                if alpha_id in active_channels:
-                    c[3] = posterize(c[3], steps)
-                vcol.data[loop_index].color = c
-
+    for loop_index, loop in _get_selected_loop_indices(mesh):
+        d_idx = iter_attr_loop_indices(mesh, vcol, loop_index, loop)
+        c = get_attr_color(vcol, d_idx)
+        if use_r:
+            c[0] = posterize(c[0], steps)
+        if use_g:
+            c[1] = posterize(c[1], steps)
+        if use_b:
+            c[2] = posterize(c[2], steps)
+        if use_a:
+            c[3] = posterize(c[3], steps)
+        set_attr_color(vcol, d_idx, c)
     mesh.update()
 
 
 def remap_selected(mesh, vcol, min0, max0, min1, max1, active_channels):
-    if mesh.use_paint_mask:
-        selected_faces = [face for face in mesh.polygons if face.select]
-        for face in selected_faces:
-            for loop_index in face.loop_indices:
-                c = vcol.data[loop_index].color
-                if red_id in active_channels:
-                    c[0] = remap(c[0], min0, max0, min1, max1)
-                if green_id in active_channels:
-                    c[1] = remap(c[1], min0, max0, min1, max1)
-                if blue_id in active_channels:
-                    c[2] = remap(c[2], min0, max0, min1, max1)
-                if alpha_id in active_channels:
-                    c[3] = remap(c[3], min0, max0, min1, max1)
-                vcol.data[loop_index].color = c
-    else:
-        vertex_mask = True if mesh.use_paint_mask_vertex else False
-        verts = mesh.vertices
+    use_r = red_id in active_channels
+    use_g = green_id in active_channels
+    use_b = blue_id in active_channels
+    use_a = alpha_id in active_channels
 
-        for loop_index, loop in enumerate(mesh.loops):
-            if not vertex_mask or verts[loop.vertex_index].select:
-                c = vcol.data[loop_index].color
-                if red_id in active_channels:
-                    c[0] = remap(c[0], min0, max0, min1, max1)
-                if green_id in active_channels:
-                    c[1] = remap(c[1], min0, max0, min1, max1)
-                if blue_id in active_channels:
-                    c[2] = remap(c[2], min0, max0, min1, max1)
-                if alpha_id in active_channels:
-                    c[3] = remap(c[3], min0, max0, min1, max1)
-                vcol.data[loop_index].color = c
-
+    for loop_index, loop in _get_selected_loop_indices(mesh):
+        d_idx = iter_attr_loop_indices(mesh, vcol, loop_index, loop)
+        c = get_attr_color(vcol, d_idx)
+        if use_r:
+            c[0] = remap(c[0], min0, max0, min1, max1)
+        if use_g:
+            c[1] = remap(c[1], min0, max0, min1, max1)
+        if use_b:
+            c[2] = remap(c[2], min0, max0, min1, max1)
+        if use_a:
+            c[3] = remap(c[3], min0, max0, min1, max1)
+        set_attr_color(vcol, d_idx, c)
     mesh.update()
 
 
 def adjust_hsv(mesh, vcol, h_offset, s_offset, v_offset, colorize):
-    if mesh.use_paint_mask:
-        selected_faces = [face for face in mesh.polygons if face.select]
-        for face in selected_faces:
-            for loop_index in face.loop_indices:
-                c = Color(vcol.data[loop_index].color[:3])
-                if colorize:
-                    c.h = fmod(0.5 + h_offset, 1.0)
-                else:
-                    c.h = fmod(1.0 + c.h + h_offset, 1.0)
-                c.s = max(0.0, min(c.s + s_offset, 1.0))
-                c.v = max(0.0, min(c.v + v_offset, 1.0))
-
-                new_color = vcol.data[loop_index].color
-                new_color[:3] = c
-                vcol.data[loop_index].color = new_color
-    else:
-        vertex_mask = True if mesh.use_paint_mask_vertex else False
-        verts = mesh.vertices
-
-        for loop_index, loop in enumerate(mesh.loops):
-            if not vertex_mask or verts[loop.vertex_index].select:
-                c = Color(vcol.data[loop_index].color[:3])
-                if colorize:
-                    c.h = fmod(0.5 + h_offset, 1.0)
-                else:
-                    c.h = fmod(1.0 + c.h + h_offset, 1.0)
-                c.s = max(0.0, min(c.s + s_offset, 1.0))
-                c.v = max(0.0, min(c.v + v_offset, 1.0))
-
-                new_color = vcol.data[loop_index].color
-                new_color[:3] = c
-                vcol.data[loop_index].color = new_color
-
+    for loop_index, loop in _get_selected_loop_indices(mesh):
+        d_idx = iter_attr_loop_indices(mesh, vcol, loop_index, loop)
+        orig = get_attr_color(vcol, d_idx)
+        c = Color(orig[:3])
+        if colorize:
+            c.h = fmod(0.5 + h_offset, 1.0)
+        else:
+            c.h = fmod(1.0 + c.h + h_offset, 1.0)
+        c.s = max(0.0, min(c.s + s_offset, 1.0))
+        c.v = max(0.0, min(c.v + v_offset, 1.0))
+        set_attr_color(vcol, d_idx, [c[0], c[1], c[2], orig[3]])
     mesh.update()
 
 
-# check isolate mode (shouldn't work in isolate mode...)
-# set random seed in parent function
-def set_island_colors_per_channel(mesh, rgba_mask, merge_similar, vmin, vmax):
-    bpy.ops.object.mode_set(mode='EDIT', toggle=False)
+def find_mesh_islands_bmesh(bm, target_faces):
+    """Fast pure-BMesh BFS island finder (avoids slow bpy.ops.mesh.select_linked / hide)."""
+    target_set = set(target_faces)
+    visited = set()
+    islands = []
 
+    for start_face in target_faces:
+        if start_face in visited:
+            continue
+        island = []
+        stack = [start_face]
+        visited.add(start_face)
+        while stack:
+            f = stack.pop()
+            island.append(f)
+            for edge in f.edges:
+                for linked_face in edge.link_faces:
+                    if linked_face in target_set and linked_face not in visited:
+                        visited.add(linked_face)
+                        stack.append(linked_face)
+        islands.append(island)
+
+    return islands
+
+
+def set_island_colors_per_channel(mesh, rgba_mask, merge_similar, vmin, vmax):
+    active_attr = get_active_color_attribute(mesh)
+    if active_attr is None:
+        active_attr = create_color_attribute(mesh, name="Attribute")
+    active_attr = ensure_corner_domain_for_paint(mesh, active_attr)
+    target_name = active_attr.name
+
+    bpy.ops.object.mode_set(mode='EDIT', toggle=False)
     bm = bmesh.from_edit_mesh(mesh)
     bm.faces.ensure_lookup_table()
-    color_layer = bm.loops.layers.color.active
 
-    # Find all islands in the mesh
-    mesh_islands = []
-    selected_faces = ([f for f in bm.faces if f.select])
-    faces = selected_faces if mesh.use_paint_mask or mesh.use_paint_mask_vertex else bm.faces
-    bpy.ops.mesh.select_all(action="DESELECT")
+    color_layer = bm.loops.layers.color.get(target_name) or bm.loops.layers.color.active
+    if color_layer is None:
+        color_layer = bm.loops.layers.color.new(target_name)
 
-    while len(faces) > 0:
-        # Select linked faces to find island
-        faces[0].select_set(True)
-        bpy.ops.mesh.select_linked()
-        mesh_islands.append([f for f in faces if f.select])
-        # Hide the island and update faces
-        bpy.ops.mesh.hide(unselected=False)
-        faces = [f for f in faces if not f.hide]
+    selected_faces = [f for f in bm.faces if f.select]
+    faces = selected_faces if (mesh.use_paint_mask or mesh.use_paint_mask_vertex) else list(bm.faces)
+    mesh_islands = find_mesh_islands_bmesh(bm, faces)
 
-    bpy.ops.mesh.reveal()  
+    island_colors = {}
+    vrange = abs(vmax - vmin)
 
-    island_colors = {} # Island face count : Random color pairs
-
-    for index, island in enumerate(mesh_islands):
-        rgba_values = []
-
+    for island in mesh_islands:
         face_count = len(island)
-        if merge_similar and face_count in island_colors.keys():
+        if merge_similar and face_count in island_colors:
             rgba_values = island_colors[face_count]
         else:
-            vrange = abs(vmax - vmin)
-            rgba_values = [(vmin + random.random() * vrange) for i in range(4)]
+            rgba_values = [(vmin + random.random() * vrange) for _ in range(4)]
             island_colors[face_count] = rgba_values
 
-        # Set island face colors (probably quite slow, due to list comprehension per face loop)
         for face in island:
             for loop in face.loops:
                 c = loop[color_layer]
-                c = [v if rgba_mask[i] else c[i] for i, v in enumerate(rgba_values)]
-                loop[color_layer] = c
+                loop[color_layer] = [
+                    rgba_values[i] if rgba_mask[i] else c[i] for i in range(4)
+                ]
 
-    # Restore selection
-    for f in selected_faces:
-        f.select = True
-
+    bmesh.update_edit_mesh(mesh)
     bm.free()
     bpy.ops.object.mode_set(mode='VERTEX_PAINT', toggle=False)
 
@@ -542,14 +584,20 @@ def set_island_colors_per_channel(mesh, rgba_mask, merge_similar, vmin, vmax):
 def get_layer_info(context):
     settings = context.scene.vertex_color_master_settings
 
-    d = ' ' # delimiter
+    d = ' '
     s = settings.src_vcol_id
-    src_type = s[:s.find(d)]
-    src_id = s[s.find(d) + 1:]
+    if not s or d not in s:
+        src_type, src_id = type_vcol, ""
+    else:
+        src_type = s[:s.find(d)]
+        src_id = s[s.find(d) + 1:]
 
     s = settings.dst_vcol_id
-    dst_type = s[:s.find(d)]
-    dst_id = s[s.find(d) + 1:]
+    if not s or d not in s:
+        dst_type, dst_id = type_vcol, ""
+    else:
+        dst_type = s[:s.find(d)]
+        dst_id = s[s.find(d) + 1:]
 
     return [src_type, src_id, dst_type, dst_id]
 
@@ -558,6 +606,7 @@ def get_validated_input(context, get_src, get_dst):
     settings = context.scene.vertex_color_master_settings
     obj = context.active_object
     mesh = obj.data
+    attrs = get_color_attributes(mesh)
 
     rv = {}
     message = None
@@ -568,29 +617,27 @@ def get_validated_input(context, get_src, get_dst):
     dst_type = layer_info[2]
     dst_id = layer_info[3]
 
-    # are these conditions actually possible?
     if message is None:
-        if (src_type == type_vcol or dst_type == type_vcol) and mesh.vertex_colors is None:
-            message = "Object has no vertex colors."
-        if (src_type == type_vgroup or dst_type == type_vgroup) and obj.vertex_groups is None:
+        if (src_type == type_vcol or dst_type == type_vcol) and (attrs is None or len(attrs) == 0):
+            message = "Object has no color attributes."
+        if (src_type == type_vgroup or dst_type == type_vgroup) and len(obj.vertex_groups) == 0:
             message = "Object has no vertex groups."
-        if (src_type == type_uv or dst_type == type_uv) and mesh.uv_layers is None:
+        if (src_type == type_uv or dst_type == type_uv) and len(mesh.uv_layers) == 0:
             message = "Object has no uv layers."
 
-    # validate src
     if get_src and message is None:
         if src_type == type_vcol:
-            if src_id in mesh.vertex_colors:
-                rv['src_vcol'] = mesh.vertex_colors[src_id]
+            if attrs and src_id in attrs:
+                rv['src_vcol'] = attrs[src_id]
                 rv['src_channel_idx'] = channel_id_to_idx(settings.src_channel_id)
             else:
-                message = "Src color layer is not valid."
+                message = "Src color attribute is not valid."
         elif src_type == type_uv:
             if src_id in mesh.uv_layers:
                 rv['src_uv'] = mesh.uv_layers[src_id]
             else:
-                message = "Src UV layer is not valid."            
-        else:
+                message = "Src UV layer is not valid."
+        elif src_type == type_vgroup:
             src_vgroup_idx = -1
             for group in obj.vertex_groups:
                 if group.name == src_id:
@@ -600,20 +647,19 @@ def get_validated_input(context, get_src, get_dst):
             if src_vgroup_idx < 0:
                 message = "Src vertex group is not valid."
 
-    # validate dst
     if get_dst and message is None:
         if dst_type == type_vcol:
-            if dst_id in mesh.vertex_colors:
-                rv['dst_vcol'] = mesh.vertex_colors[dst_id]
+            if attrs and dst_id in attrs:
+                rv['dst_vcol'] = attrs[dst_id]
                 rv['dst_channel_idx'] = channel_id_to_idx(settings.dst_channel_id)
             else:
-                message = "Dst color layer is not valid."
+                message = "Dst color attribute is not valid."
         elif dst_type == type_uv:
             if dst_id in mesh.uv_layers:
                 rv['dst_uv'] = mesh.uv_layers[dst_id]
             else:
-                message = "Dst UV layer is not valid." 
-        else:
+                message = "Dst UV layer is not valid."
+        elif dst_type == type_vgroup:
             dst_vgroup_idx = -1
             for group in obj.vertex_groups:
                 if group.name == dst_id:

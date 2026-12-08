@@ -15,14 +15,12 @@
 #  All rights reserved.
 #  ***** GPL LICENSE BLOCK *****
 
-# <pep8 compliant>
-
 import bpy
 from bpy.types import Menu
-from bpy.props import *
 
 from .vcm_globals import *
 from .vcm_helpers import (
+    get_active_color_attribute,
     get_isolated_channel_ids,
     get_layer_info,
 )
@@ -34,27 +32,30 @@ class VERTEXCOLORMASTER_PT_MainPanel(bpy.types.Panel):
     bl_idname = 'VERTEXCOLORMASTER_PT_MainPanel'
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
-    bl_category =  'VCM'
+    bl_category = 'VCM'
     bl_context = 'vertexpaint'
-    # bl_options = {'DEFAULT_CLOSED'}
 
     def draw(self, context):
         layout = self.layout
         obj = context.active_object
         settings = context.scene.vertex_color_master_settings
 
-        if not obj.data.vertex_colors.active:
-            layout.label(text="No active vertex color layer")
+        if obj is None or obj.type != 'MESH':
+            layout.label(text="No active mesh object")
             return
 
-        # use active mesh active vcol layer name to determine whether or not
-        # should we be in isolate mode or not
-        isolate = get_isolated_channel_ids(obj.data.vertex_colors.active)
+        active_attr = get_active_color_attribute(obj.data)
+        if active_attr is None:
+            layout.label(text="No active color attribute")
+            row = layout.row()
+            row.operator('vertexcolormaster.fill', text="Create & Fill Color Attribute").value = 1.0
+            return
+
+        isolate = get_isolated_channel_ids(active_attr)
         if isolate is not None:
             return self.draw_isolate_mode_layout(context, obj, isolate[0], isolate[1], settings)
 
         self.draw_standard_layout(context, obj, settings)
-
 
     def draw_standard_layout(self, context, obj, settings):
         layout = self.layout
@@ -66,7 +67,8 @@ class VERTEXCOLORMASTER_PT_MainPanel(bpy.types.Panel):
         draw_src_dst_operations(context, layout, obj, settings)
         layout.separator()
         draw_misc_operations(context, layout, obj, settings)
-
+        layout.separator()
+        draw_cry_detail_bending(context, layout, obj, settings)
 
     def draw_isolate_mode_layout(self, context, obj, vcol_id, channel_id, settings):
         layout = self.layout
@@ -89,39 +91,37 @@ class VERTEXCOLORMASTER_PT_MainPanel(bpy.types.Panel):
 
 
 class VERTEXCOLORMASTER_MT_PieMain(Menu):
-    # label is displayed at the center of the pie menu.
     bl_label = "Vertex Color Master"
     bl_idname = "VERTEXCOLORMASTER_MT_PieMain"
 
     @classmethod
     def poll(cls, context):
         obj = context.active_object
-        # FIXME: this is not working for some reason...
-        return obj is not None # and obj.mode is 'VERTEX_PAINT'
+        return obj is not None and obj.type == 'MESH' and obj.mode == 'VERTEX_PAINT'
 
     def draw(self, context):
         layout = self.layout
         obj = context.active_object
         settings = context.scene.vertex_color_master_settings
-        isolate = get_isolated_channel_ids(obj.data.vertex_colors.active)
+        active_attr = get_active_color_attribute(obj.data)
+        isolate = get_isolated_channel_ids(active_attr)
         mode = 'STANDARD' if isolate is None else 'ISOLATE'
 
-        # create top level pie layout
         pie = layout.menu_pie()
 
-        # need container layouts for each pie direction (L,R,B,T,TL,TR,BL,BR order)
-        col = pie.column() # Left
+        col = pie.column()  # Left
         draw_brush_settings(context, col, obj, settings, mode, pie=True)
-        # col.separator()
-        col = pie.column() # Right
+
+        col = pie.column()  # Right
         draw_active_channel_operations(context, col, obj, settings, mode, pie=True)
         col.separator()
         draw_misc_operations(context, col, obj, settings, mode, pie=True)
-        col = pie.column() # Bottom
-        col = pie.column() # Top
+
+        col = pie.column()  # Bottom
+
+        col = pie.column()  # Top
         if isolate is None:
             row = col.row()
-            # row.alignment = 'CENTER'
             row.emboss = 'RADIAL_MENU'
             row.label(text="Isolate Channel")
             row = col.row()
@@ -132,20 +132,25 @@ class VERTEXCOLORMASTER_MT_PieMain(Menu):
         else:
             row = col.row()
             row.emboss = 'RADIAL_MENU'
-            row.label(text="Isolated '{0}.{1}'".format(isolate[0], isolate[1]))            
+            row.label(text="Isolated '{0}.{1}'".format(isolate[0], isolate[1]))
             row = col.row(align=True)
             row.operator('vertexcolormaster.apply_isolated', text="Apply Changes").discard = False
             row.operator('vertexcolormaster.apply_isolated', text="Discard Changes").discard = True
 
 
-# Menu functions for drawing sub-panels
 def draw_brush_settings(context, layout, obj, settings, mode='STANDARD', pie=False):
-    brush = context.tool_settings.vertex_paint.brush
+    vp = getattr(context.tool_settings, "vertex_paint", None)
+    brush = getattr(vp, "brush", None) if vp else None
+
     col = layout.column()
     row = col.row()
     if pie:
         row.emboss = 'RADIAL_MENU'
     row.label(text="Brush Settings")
+
+    if brush is None:
+        col.label(text="No active brush selected")
+        return
 
     if mode == 'STANDARD' and not pie:
         row = col.row(align=False)
@@ -176,9 +181,11 @@ def draw_brush_settings(context, layout, obj, settings, mode='STANDARD', pie=Fal
     row.operator('vertexcolormaster.edit_brush_settings', text="Add").blend_mode = 'ADD'
     row.operator('vertexcolormaster.edit_brush_settings', text="Sub").blend_mode = 'SUB'
     row.operator('vertexcolormaster.edit_brush_settings', text="Blur").blend_mode = 'BLUR'
-    row = col.row(align=True)
-    row.prop(brush, 'strength', text="Strength")
-    if mode == 'STANDARD':
+
+    if hasattr(brush, 'strength'):
+        row = col.row(align=True)
+        row.prop(brush, 'strength', text="Strength")
+    if mode == 'STANDARD' and hasattr(brush, 'use_alpha'):
         row = col.row(align=True)
         row.prop(brush, 'use_alpha', text="Affect Alpha")
 
@@ -206,8 +213,10 @@ def draw_active_channel_operations(context, layout, obj, settings, mode='STANDAR
                 iso_channel_id = channel_id
                 break
 
-        row.operator('vertexcolormaster.isolate_channel',
-            text="Isolate Active Channel").src_channel_id = iso_channel_id
+        row.operator(
+            'vertexcolormaster.isolate_channel',
+            text="Isolate Active Channel"
+        ).src_channel_id = iso_channel_id
         row.enabled = can_isolate
 
     col = layout.column(align=True)
@@ -219,7 +228,6 @@ def draw_active_channel_operations(context, layout, obj, settings, mode='STANDAR
     if mode == 'STANDARD':
         row.operator('vertexcolormaster.invert', text='Invert')
     else:
-        # Use built-in, as it's much faster
         row.operator('paint.vertex_color_invert', text='Invert')
     row.operator('vertexcolormaster.posterize', text='Posterize')
     row = col.row(align=True)
@@ -270,19 +278,24 @@ def draw_src_dst_operations(context, layout, obj, settings):
 
         col = layout.column(align=True)
         row = col.row(align=True)
-        row.operator('vertexcolormaster.rgb_to_grayscale',
-            text="Src RGB to luminosity")
+        row.operator('vertexcolormaster.rgb_to_grayscale', text="Src RGB to luminosity")
         row = col.row(align=True)
-        row.operator('vertexcolormaster.copy_channel', text="Src ({0}) to Dst RGB".format(
-            settings.src_channel_id)).all_channels = True
+        row.operator(
+            'vertexcolormaster.copy_channel',
+            text="Src ({0}) to Dst RGB".format(settings.src_channel_id)
+        ).all_channels = True
     elif src_type == type_vgroup and dst_type == type_vcol:
         row = layout.row(align=True)
-        row.operator('vertexcolormaster.weights_to_color',
-            text="Weights to Dst ({0})".format(settings.dst_channel_id))
+        row.operator(
+            'vertexcolormaster.weights_to_color',
+            text="Weights to Dst ({0})".format(settings.dst_channel_id)
+        )
     elif src_type == type_vcol and dst_type == type_vgroup:
         row = layout.row(align=True)
-        row.operator('vertexcolormaster.color_to_weights',
-            text="Src ({0}) to Weights".format(settings.src_channel_id))
+        row.operator(
+            'vertexcolormaster.color_to_weights',
+            text="Src ({0}) to Weights".format(settings.src_channel_id)
+        )
     elif src_type == type_uv and dst_type == type_vcol:
         row = layout.row(align=True)
         row.operator('vertexcolormaster.uvs_to_color', text="UVs to Color")
@@ -296,7 +309,6 @@ def draw_src_dst_operations(context, layout, obj, settings):
         row = layout.row(align=True)
         row.operator('vertexcolormaster.color_to_normals', text="Color to Normals")
     else:
-        # unsupported: vgroup <-> vgroup, uv <-> uv, vgroup <-> uv
         row = layout.row(align=True)
         row.label(text="Src > Dst is unsupported")
 
@@ -327,3 +339,26 @@ def draw_misc_operations(context, layout, obj, settings, mode='STANDARD', pie=Fa
     row.operator('vertexcolormaster.gradient', text="Linear Gradient").circular_gradient = False
     row = col.row(align=True)
     row.operator('vertexcolormaster.gradient', text="Circular Gradient").circular_gradient = True
+
+
+def draw_cry_detail_bending(context, layout, obj, settings):
+    col = layout.column(align=True)
+    row = col.row()
+    row.label(text="CryEngine Detail Bending")
+
+    op_id = 'vertexcolormaster.cry_detail_bending'
+    col = layout.column(align=True)
+    row = col.row(align=True)
+    row.scale_y = 1.4
+    op = row.operator(op_id, text="Auto Paint RGB", icon='OUTLINER_OB_FORCE_FIELD')
+    op.write_r = True
+    op.write_g = True
+    op.write_b = True
+
+    row = col.row(align=True)
+    op = row.operator(op_id, text="R Edge")
+    op.write_r, op.write_g, op.write_b = True, False, False
+    op = row.operator(op_id, text="G Phase")
+    op.write_r, op.write_g, op.write_b = False, True, False
+    op = row.operator(op_id, text="B Bend")
+    op.write_r, op.write_g, op.write_b = False, False, True

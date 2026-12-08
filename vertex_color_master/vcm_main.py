@@ -15,24 +15,30 @@
 #  All rights reserved.
 #  ***** GPL LICENSE BLOCK *****
 
-# <pep8 compliant>
-
 import bpy
-from bpy.props import *
+from bpy.props import (
+    BoolProperty,
+    EnumProperty,
+    FloatProperty,
+    FloatVectorProperty,
+)
 from mathutils import Color
 from .vcm_globals import *
-from .vcm_helpers import rgb_to_luminosity
+from .vcm_helpers import get_color_attributes
 
-# VERTEXCOLORMASTER_Properties
+
 class VertexColorMasterProperties(bpy.types.PropertyGroup):
 
     def update_active_channels(self, context):
         if self.use_grayscale or not self.match_brush_to_active_channels:
             return None
 
-        active_channels = self.active_channels
+        vp = getattr(context.tool_settings, "vertex_paint", None)
+        brush = getattr(vp, "brush", None) if vp else None
+        if brush is None:
+            return None
 
-        # set draw color based on mask
+        active_channels = self.active_channels
         draw_color = [0.0, 0.0, 0.0]
         if red_id in active_channels:
             draw_color[0] = 1.0
@@ -41,21 +47,26 @@ class VertexColorMasterProperties(bpy.types.PropertyGroup):
         if blue_id in active_channels:
             draw_color[2] = 1.0
 
-        context.tool_settings.vertex_paint.brush.color = draw_color
-
+        brush.color = draw_color
         return None
 
     def update_brush_value_isolate(self, context):
-        brush = context.tool_settings.vertex_paint.brush
+        vp = getattr(context.tool_settings, "vertex_paint", None)
+        brush = getattr(vp, "brush", None) if vp else None
+        if brush is None:
+            return None
+
         v1 = self.brush_value_isolate
         v2 = self.brush_secondary_value_isolate
         brush.color = Color((v1, v1, v1))
         brush.secondary_color = Color((v2, v2, v2))
-
         return None
 
     def toggle_grayscale(self, context):
-        brush = context.tool_settings.vertex_paint.brush
+        vp = getattr(context.tool_settings, "vertex_paint", None)
+        brush = getattr(vp, "brush", None) if vp else None
+        if brush is None:
+            return None
 
         if self.use_grayscale:
             self.brush_color = brush.color
@@ -94,20 +105,18 @@ class VertexColorMasterProperties(bpy.types.PropertyGroup):
         update=toggle_grayscale
     )
 
-    # Used only to store the color between RGBA and isolate modes
     brush_color: FloatVectorProperty(
         name="Brush Color",
         description="Brush primary color.",
-        default=(1, 0, 0)
+        default=(1.0, 0.0, 0.0)
     )
 
     brush_secondary_color: FloatVectorProperty(
         name="Brush Secondary Color",
         description="Brush secondary color.",
-        default=(1, 0, 0)
+        default=(1.0, 0.0, 0.0)
     )
 
-    # Replacement for color in the isolate mode UI
     brush_value_isolate: FloatProperty(
         name="Brush Value",
         description="Value of the brush color.",
@@ -117,7 +126,7 @@ class VertexColorMasterProperties(bpy.types.PropertyGroup):
     )
 
     brush_secondary_value_isolate: FloatProperty(
-        name="Brush Value",
+        name="Brush Secondary Value",
         description="Value of the brush secondary color.",
         default=0.0,
         min=0.0, max=1.0,
@@ -126,53 +135,56 @@ class VertexColorMasterProperties(bpy.types.PropertyGroup):
 
     def vcol_layer_items(self, context):
         obj = context.active_object
-        mesh = obj.data
+        if obj is None or obj.type != 'MESH':
+            return [("{0} {1}".format(type_normal, "Normals"), "Normals", "")]
 
-        items = [] if mesh.vertex_colors is None else [
-            ("{0} {1}".format(type_vcol, vcol.name), 
-             vcol.name, "") for vcol in mesh.vertex_colors]
+        mesh = obj.data
+        attrs = get_color_attributes(mesh)
+
+        items = [] if attrs is None else [
+            ("{0} {1}".format(type_vcol, attr.name), attr.name, "")
+            for attr in attrs
+        ]
         ext = [] if obj.vertex_groups is None else [
-            ("{0} {1}".format(type_vgroup, group.name),
-             "W: " + group.name, "") for group in obj.vertex_groups]
+            ("{0} {1}".format(type_vgroup, group.name), "W: " + group.name, "")
+            for group in obj.vertex_groups
+        ]
         items.extend(ext)
         ext = [] if mesh.uv_layers is None else [
-            ("{0} {1}".format(type_uv, uv.name),
-             "UV: " + uv.name, "") for uv in mesh.uv_layers]
+            ("{0} {1}".format(type_uv, uv.name), "UV: " + uv.name, "")
+            for uv in mesh.uv_layers
+        ]
         items.extend(ext)
-        ext = [("{0} {1}".format(type_normal, "Normals"), "Normals", "")]
-        items.extend(ext)
+        items.append(("{0} {1}".format(type_normal, "Normals"), "Normals", ""))
 
         return items
 
     src_vcol_id: EnumProperty(
         name="Source Layer",
         items=vcol_layer_items,
-        description="Source (Src) vertex color layer.",
+        description="Source (Src) color attribute or data layer.",
     )
 
     src_channel_id: EnumProperty(
         name="Source Channel",
         items=channel_items,
-        # default=red_id,
         description="Source (Src) color channel."
     )
 
     dst_vcol_id: EnumProperty(
         name="Destination Layer",
         items=vcol_layer_items,
-        description="Destination (Dst) vertex color layer.",
+        description="Destination (Dst) color attribute or data layer.",
     )
 
     dst_channel_id: EnumProperty(
         name="Destination Channel",
         items=channel_items,
-        # default=green_id,
         description="Destination (Dst) color channel."
     )
 
-    channel_blend_mode: bpy.props.EnumProperty(
+    channel_blend_mode: EnumProperty(
         name="Channel Blend Mode",
         items=channel_blend_mode_items,
         description="Channel blending operation.",
     )
-   

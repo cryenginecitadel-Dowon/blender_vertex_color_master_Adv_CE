@@ -15,8 +15,6 @@
 #  All rights reserved.
 #  ***** GPL LICENSE BLOCK *****
 
-# <pep8 compliant>
-
 red_id = 'R'
 green_id = 'G'
 blue_id = 'B'
@@ -30,28 +28,32 @@ type_uv = 'UV'
 type_normal = 'NORMALS'
 valid_layer_types = [type_vcol, type_vgroup, type_uv, type_normal]
 
-channel_items = ((red_id, "R", ""),
-                 (green_id, "G", ""),
-                 (blue_id, "B", ""),
-                 (alpha_id, "A", ""))
+channel_items = (
+    (red_id, "R", ""),
+    (green_id, "G", ""),
+    (blue_id, "B", ""),
+    (alpha_id, "A", ""),
+)
 
-brush_blend_mode_items = (('MIX', "Mix", ""),
-                          ('ADD', "Add", ""),
-                          ('SUB', "Sub", ""),
-                          ('MUL', "Multiply", ""),
-                          ('BLUR', "Blur", ""),
-                          ('LIGHTEN', "Lighten", ""),
-                          ('DARKEN', "Darken", ""))
+brush_blend_mode_items = (
+    ('MIX', "Mix", ""),
+    ('ADD', "Add", ""),
+    ('SUB', "Sub", ""),
+    ('MUL', "Multiply", ""),
+    ('BLUR', "Blur", ""),
+    ('LIGHTEN', "Lighten", ""),
+    ('DARKEN', "Darken", ""),
+)
 
-channel_blend_mode_items = (('ADD', "Add", ""),
-                            ('SUB', "Subtract", ""),
-                            ('MUL', "Multiply", ""),
-                            ('DIV', "Divide", ""),
-                            ('LIGHTEN', "Lighten",  ""),
-                            ('DARKEN', "Darken", ""),
-                            ('MIX', "Mix", ""))
+channel_blend_mode_items = (
+    ('ADD', "Add", ""),
+    ('SUB', "Subtract", ""),
+    ('MUL', "Multiply", ""),
+    ('DIV', "Divide", ""),
+    ('LIGHTEN', "Lighten", ""),
+    ('DARKEN', "Darken", ""),
+    ('MIX', "Mix", ""),
+)
 
-default_brush_name = 'Draw' # Changed to Add in 2.81 for some reason
-
- # VCM-ISO_<CHANNEL_ID>_<VCOL_ID> ex. VCM-ISO_R_Col
+default_brush_name = 'Draw'
 isolate_mode_name_prefix = 'VCM-ISO'
