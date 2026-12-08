@@ -37,7 +37,7 @@ from . import vcm_crybend
 bl_info = {
     "name": "Vertex Color Master",
     "author": "Andrew Palmer (Updated for Blender 5.3)",
-    "version": (0, 91, 0),
+    "version": (0, 91, 1),
     "blender": (5, 3, 0),
     "location": "Vertex Paint | View3D > VCM",
     "description": "Tools for manipulating vertex color / color attribute data (Blender 5.3 compatible).",

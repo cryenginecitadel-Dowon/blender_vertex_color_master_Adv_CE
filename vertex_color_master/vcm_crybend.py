@@ -101,6 +101,15 @@ R = leaf edge flutter, G = per-leaf phase, B = bending from leaf base to tip"""
     write_r: BoolProperty(name="R", default=True, description="Write Red (edge flutter)")
     write_g: BoolProperty(name="G", default=True, description="Write Green (per-leaf phase)")
     write_b: BoolProperty(name="B", default=True, description="Write Blue (bending)")
+    other_channels: EnumProperty(
+        name="Unchecked Channels",
+        items=(
+            ('CLEAR', "Clear to 0", "Channels that are not checked are set to 0 (black)"),
+            ('KEEP', "Keep", "Channels that are not checked keep their current values"),
+        ),
+        default='CLEAR',
+        description="What happens to the R/G/B channels that are switched off",
+    )
     raw_values: BoolProperty(
         name="Exact Byte Values",
         default=True,
@@ -149,6 +158,7 @@ R = leaf edge flutter, G = per-leaf phase, B = bending from leaf base to tip"""
         row.prop(self, 'write_r', toggle=True)
         row.prop(self, 'write_g', toggle=True)
         row.prop(self, 'write_b', toggle=True)
+        layout.prop(self, 'other_channels', text="Unchecked")
         layout.prop(self, 'raw_values')
 
         box = layout.box()
@@ -300,12 +310,12 @@ R = leaf edge flutter, G = per-leaf phase, B = bending from leaf base to tip"""
 
         mask = _paint_mask_loops(mesh, loop_vert, poly_start, poly_total)
         sel = slice(None) if mask is None else mask
-        if self.write_r:
-            colors[sel, 0] = result['r'][sel]
-        if self.write_g:
-            colors[sel, 1] = result['g'][sel]
-        if self.write_b:
-            colors[sel, 2] = result['b'][sel]
+        clear = self.other_channels == 'CLEAR'
+        for idx, write, key in ((0, self.write_r, 'r'), (1, self.write_g, 'g'), (2, self.write_b, 'b')):
+            if write:
+                colors[sel, idx] = result[key][sel]
+            elif clear:
+                colors[sel, idx] = 0.0
 
         attr.data.foreach_set(prop, colors.ravel())
         mesh.update()

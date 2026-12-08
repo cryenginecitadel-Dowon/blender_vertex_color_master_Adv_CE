@@ -355,10 +355,16 @@ def draw_cry_detail_bending(context, layout, obj, settings):
     op.write_g = True
     op.write_b = True
 
+    op.other_channels = 'CLEAR'
+
+    # single-channel buttons re-paint one channel and keep the others
     row = col.row(align=True)
     op = row.operator(op_id, text="R Edge")
     op.write_r, op.write_g, op.write_b = True, False, False
+    op.other_channels = 'KEEP'
     op = row.operator(op_id, text="G Phase")
     op.write_r, op.write_g, op.write_b = False, True, False
+    op.other_channels = 'KEEP'
     op = row.operator(op_id, text="B Bend")
     op.write_r, op.write_g, op.write_b = False, False, True
+    op.other_channels = 'KEEP'
