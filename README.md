@@ -65,8 +65,16 @@ You'll find it in the **VCM** sidebar tab in Vertex Paint mode, in its own **Cry
 Added to the main **Vertex Color Master** panel (*Misc Operations*), useful for any asset:
 
 - **Ambient Occlusion**: computes AO per vertex with ray casts on the mesh (no render bake) and writes it to the active channels, e.g. RGB, or Alpha only. *Two Sided* mode handles thin leaves and cards. Samples, distance, strength, gamma and smoothing can be tuned in the Redo panel.
+
+  <img src="README_img/vcm_ambient_occlusion.gif" width="872" alt="Ambient Occlusion">
+
 - **Gradient from Selection**: 0 at the selected vertices → 1 at the farthest vertex, measured *along the surface* (follows stems and branches) or in a straight line. Handy for root-to-tip gradients.
+
+  <img src="README_img/vcm_gradient_from_selection.gif" width="872" alt="Gradient from Selection">
+
 - **Bake to Texture**: bakes vertex colors to images in UV space, as grayscale images per channel and/or one RGBA image. Values are copied exactly (255 stays 255), with padding and options for overlapping UV shells. Images can also be saved as PNG.
+
+  <img src="README_img/vcm_bake_to_texture.gif" width="872" alt="Bake to Texture">
 
 The panel title shows the installed version (e.g. *Vertex Color Master v0.94.0*).
 
