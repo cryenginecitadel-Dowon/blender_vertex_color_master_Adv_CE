@@ -45,6 +45,7 @@ class BendParams:
         self.r_base_fade = 0.1           # fade red to 0 near the leaf base (0..1 of leaf length)
         self.r_tip = 0.1                 # leaf tip counts as edge over this length (0..1)
         self.r_bins = 12                 # slices along the leaf used to measure local width
+        self.r_mode = 'BOUNDARY'         # 'BOUNDARY' (open mesh border = 1) | 'WIDTH' (slice width only)
 
         # green - phase
         self.g_min = 0.0
@@ -131,6 +132,47 @@ def build_face_islands(loop_vert, poly_start, poly_total, uvs=None, eps=1e-5):
     return island_of_poly, len(labels)
 
 
+def build_boundary_segments(loop_vert, poly_start, poly_total):
+    """
+    Open mesh border edges (used by exactly one face, ignoring UV seams).
+    Returns (N,2) array of loop index pairs (la, lb) on the owning face.
+    """
+    lv = loop_vert.tolist()
+    edge_map = {}
+    for p, (s, t) in enumerate(zip(poly_start.tolist(), poly_total.tolist())):
+        for i in range(t):
+            la = s + i
+            lb = s + (i + 1) % t
+            va, vb = lv[la], lv[lb]
+            key = (va, vb) if va < vb else (vb, va)
+            ent = edge_map.get(key)
+            if ent is None:
+                edge_map[key] = [la, lb, 1]
+            else:
+                ent[2] += 1
+    segs = [(e[0], e[1]) for e in edge_map.values() if e[2] == 1]
+    if not segs:
+        return np.zeros((0, 2), dtype=np.int64)
+    return np.array(segs, dtype=np.int64)
+
+
+def point_segment_distance(pts, a, b, chunk=2048):
+    """Min distance from each point (N,2) to a set of segments a->b (S,2)."""
+    n = len(pts)
+    out = np.full(n, np.inf)
+    if len(a) == 0 or n == 0:
+        return out
+    ab = b - a
+    ab2 = np.maximum((ab * ab).sum(axis=1), 1e-24)
+    for i in range(0, n, chunk):
+        P = pts[i:i + chunk, None, :]                       # (n,1,2)
+        t = np.clip(((P - a[None]) * ab[None]).sum(axis=2) / ab2[None], 0.0, 1.0)
+        proj = a[None] + t[..., None] * ab[None]
+        d = np.sqrt(((P - proj) ** 2).sum(axis=2))
+        out[i:i + chunk] = d.min(axis=1)
+    return out
+
+
 # ---------------------------------------------------------------------
 # Per-island leaf frame (axis along the leaf, axis across the leaf)
 # ---------------------------------------------------------------------
@@ -178,6 +220,29 @@ def leaf_coordinates(pts2, pos3, root, axis_mode='AUTO'):
     span = smax - smin
     t = (s - smin) / span if span > 1e-12 else np.zeros_like(s)
     return t, w
+
+
+def midrib_frame(t, w, bins=12):
+    """Returns (distance to midrib, local half width) per point."""
+    n = len(t)
+    bins = max(1, int(bins))
+    idx = np.minimum((t * bins).astype(np.int64), bins - 1)
+    wmin = np.full(bins, np.nan)
+    wmax = np.full(bins, np.nan)
+    for b in range(bins):
+        sel = idx == b
+        if np.any(sel):
+            wmin[b] = w[sel].min()
+            wmax[b] = w[sel].max()
+    centers = (np.arange(bins) + 0.5) / bins
+    ok = ~np.isnan(wmin)
+    if n == 0 or not np.any(ok):
+        return np.zeros(n), np.ones(n)
+    mid = np.interp(t, centers[ok], (wmin[ok] + wmax[ok]) * 0.5)
+    hw_b = (wmax[ok] - wmin[ok]) * 0.5
+    hw = np.interp(t, centers[ok], hw_b)
+    floor = max(float(np.max(hw_b)) * 0.05, 1e-9)
+    return np.abs(w - mid), np.maximum(hw, floor)
 
 
 def edge_factor(t, w, bins=12):
@@ -238,6 +303,9 @@ def compute_detail_bending(co, loop_vert, poly_start, poly_total, uvs, params,
             loop_vert, poly_start, poly_total, uvs if use_uv else None)
     loop_island = island_of_poly[loop_poly]
 
+    segs = build_boundary_segments(loop_vert, poly_start, poly_total) if p.r_mode == 'BOUNDARY' else None
+    seg_island = loop_island[segs[:, 0]] if segs is not None and len(segs) else None
+
     pos = co[loop_vert]
     root = np.asarray(p.root, dtype=np.float64)
 
@@ -283,7 +351,24 @@ def compute_detail_bending(co, loop_vert, poly_start, poly_total, uvs, params,
         t, w = leaf_coordinates(pts2, pos[L], root, axis_mode)
         leaf_t[L] = t
 
-        e = edge_factor(t, w, p.r_bins)
+        e = None
+        if p.r_mode == 'BOUNDARY' and seg_island is not None:
+            S = np.nonzero(seg_island == k)[0]
+            if len(S):
+                if use_uv:
+                    a = uvs[segs[S, 0]].astype(np.float64)
+                    b2 = uvs[segs[S, 1]].astype(np.float64)
+                else:
+                    loc = {int(l): i for i, l in enumerate(L)}
+                    a = pts2[[loc[int(x)] for x in segs[S, 0]]]
+                    b2 = pts2[[loc[int(x)] for x in segs[S, 1]]]
+                d_edge = point_segment_distance(pts2, a, b2)
+                d_mid, _hw = midrib_frame(t, w, p.r_bins)
+                tot = d_mid + d_edge
+                e = np.where(tot > 1e-12, d_mid / np.maximum(tot, 1e-12), 1.0)
+                e[d_edge <= 1e-9] = 1.0              # exactly on the open border
+        if e is None:
+            e = edge_factor(t, w, p.r_bins)
         if p.r_tip > 0.0:
             e = np.maximum(e, np.clip((t - (1.0 - p.r_tip)) / p.r_tip, 0.0, 1.0))
         e = e ** max(p.r_falloff, 1e-3)

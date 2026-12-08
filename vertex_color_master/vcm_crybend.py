@@ -127,6 +127,15 @@ R = leaf edge flutter, G = per-leaf phase, B = bending from leaf base to tip"""
     )
 
     # --- red ---
+    r_mode: EnumProperty(
+        name="Edge Detection",
+        items=(
+            ('BOUNDARY', "Mesh Border", "Vertices on the open mesh border (outline, slits) get full red; "
+                                        "inside, red follows midrib distance vs. border distance"),
+            ('WIDTH', "Leaf Width", "Red from the local leaf width only (for closed / thick leaves)"),
+        ),
+        default='BOUNDARY',
+    )
     r_falloff: FloatProperty(name="Falloff", default=1.5, min=0.1, max=8.0,
                              description="Curve from midrib (0) to edge (1). Higher = darker leaf center")
     r_strength: FloatProperty(name="Strength", default=1.0, min=0.0, max=1.0, subtype='FACTOR')
@@ -175,6 +184,7 @@ R = leaf edge flutter, G = per-leaf phase, B = bending from leaf base to tip"""
         box.label(text="R - Edge Flutter")
         col = box.column(align=True)
         col.enabled = self.write_r
+        col.prop(self, 'r_mode', text="")
         col.prop(self, 'r_strength', slider=True)
         col.prop(self, 'r_falloff')
         col.prop(self, 'r_base_fade', slider=True)
@@ -288,6 +298,7 @@ R = leaf edge flutter, G = per-leaf phase, B = bending from leaf base to tip"""
             r_base_fade=self.r_base_fade,
             r_tip=self.r_tip,
             r_bins=self.r_bins,
+            r_mode=self.r_mode,
             g_min=self.g_min,
             g_max=self.g_max,
             seed=self.seed,
