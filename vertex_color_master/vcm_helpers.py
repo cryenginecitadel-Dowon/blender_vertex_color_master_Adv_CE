@@ -540,28 +540,24 @@ def find_mesh_islands_bmesh(bm, target_faces):
 
 
 def set_island_colors_per_channel(mesh, rgba_mask, merge_similar, vmin, vmax):
+    """Random value per mesh island for the masked RGBA channels (no mode switching)."""
+    from .vcm_meshdata import (
+        selected_face_mask, mesh_face_islands, island_loop_indices,
+        read_corner_colors, write_corner_colors,
+    )
+
     active_attr = get_active_color_attribute(mesh)
     if active_attr is None:
         active_attr = create_color_attribute(mesh, name="Attribute")
     active_attr = ensure_corner_domain_for_paint(mesh, active_attr)
-    target_name = active_attr.name
 
-    bpy.ops.object.mode_set(mode='EDIT', toggle=False)
-    bm = bmesh.from_edit_mesh(mesh)
-    bm.faces.ensure_lookup_table()
-
-    color_layer = bm.loops.layers.color.get(target_name) or bm.loops.layers.color.active
-    if color_layer is None:
-        color_layer = bm.loops.layers.color.new(target_name)
-
-    selected_faces = [f for f in bm.faces if f.select]
-    faces = selected_faces if (mesh.use_paint_mask or mesh.use_paint_mask_vertex) else list(bm.faces)
-    mesh_islands = find_mesh_islands_bmesh(bm, faces)
+    islands, poly_start, poly_total = mesh_face_islands(mesh, selected_face_mask(mesh))
+    colors, prop = read_corner_colors(active_attr, len(mesh.loops))
 
     island_colors = {}
     vrange = abs(vmax - vmin)
 
-    for island in mesh_islands:
+    for island in islands:
         face_count = len(island)
         if merge_similar and face_count in island_colors:
             rgba_values = island_colors[face_count]
@@ -569,16 +565,12 @@ def set_island_colors_per_channel(mesh, rgba_mask, merge_similar, vmin, vmax):
             rgba_values = [(vmin + random.random() * vrange) for _ in range(4)]
             island_colors[face_count] = rgba_values
 
-        for face in island:
-            for loop in face.loops:
-                c = loop[color_layer]
-                loop[color_layer] = [
-                    rgba_values[i] if rgba_mask[i] else c[i] for i in range(4)
-                ]
+        L = island_loop_indices(island, poly_start, poly_total)
+        for i in range(4):
+            if rgba_mask[i]:
+                colors[L, i] = rgba_values[i]
 
-    bmesh.update_edit_mesh(mesh)
-    bm.free()
-    bpy.ops.object.mode_set(mode='VERTEX_PAINT', toggle=False)
+    write_corner_colors(mesh, active_attr, colors, prop)
 
 
 def get_layer_info(context):

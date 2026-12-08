@@ -19,6 +19,7 @@ if "bpy" in locals():
     import importlib
     importlib.reload(vcm_globals)
     importlib.reload(vcm_helpers)
+    importlib.reload(vcm_meshdata)
     importlib.reload(vcm_main)
     importlib.reload(vcm_menus)
     importlib.reload(vcm_ops)
@@ -28,6 +29,7 @@ if "bpy" in locals():
 import bpy
 from . import vcm_globals
 from . import vcm_helpers
+from . import vcm_meshdata
 from . import vcm_main
 from . import vcm_menus
 from . import vcm_ops
@@ -37,7 +39,7 @@ from . import vcm_crybend
 bl_info = {
     "name": "Vertex Color Master",
     "author": "Andrew Palmer (Updated for Blender 5.3)",
-    "version": (0, 91, 3),
+    "version": (0, 92, 0),
     "blender": (5, 3, 0),
     "location": "Vertex Paint | View3D > VCM",
     "description": "Tools for manipulating vertex color / color attribute data (Blender 5.3 compatible).",

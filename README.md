@@ -29,6 +29,10 @@ This fork keeps the original VCM workflow intact and adds CryEngine-focused auto
 - Uses the modern `color_attributes` API instead of the deprecated `vertex_colors`.
 - Handles both *Face Corner* and *Point* color attributes (point attributes are converted to face corner for painting).
 - Targets **Blender 5.3**, minimum **Blender 4.2**.
+- **Redo panel fixes** (Adjust Last Operation), which the original author lists as an open issue for the Blender 4.x port:
+  - *Linear / Circular Gradient* can be adjusted after drawing (colors, circular, hue blend).
+  - *Random Mesh Island Colors*, *Islands* and *Blur Channel Values* no longer switch to Edit / Weight Paint mode internally; they work directly on mesh data, which is also faster.
+  - *Fill*, *Invert* and *Posterize* remember the channels they were run on, and the channels can be changed in the Redo panel.
 
 ### CryEngine Detail Bending (new)
 
@@ -66,7 +70,7 @@ You'll find it in the **VCM** sidebar tab in Vertex Paint mode, under **CryEngin
 
 ## Roadmap
 
-- **Redo panel fixes:** the original author notes that the Redo panel doesn't work correctly in the Blender 4.x port. This is being addressed for the next release, starting with the gradient tools and the operators that switch modes internally (island colors, channel blur).
+- **Redo panel:** most issues fixed in 0.92.0. Brush color handling of *Isolate Channel* / *Apply* under undo still needs checking on Blender 4.3+.
 - **More CryEngine vertex color helpers:** additional setups used by CryEngine assets beyond vegetation bending.
 
 Feedback and issue reports from CryEngine artists are very welcome.
@@ -77,6 +81,7 @@ Feedback and issue reports from CryEngine artists are very welcome.
 
 | Version | Changes |
 |---|---|
+| 0.92.0 | Redo panel fixes: gradient, island colors, channel blur, Fill / Invert / Posterize channels |
 | 0.91.3 | Split leaves are detected automatically; the red channel method is chosen per leaf |
 | 0.91.2 | Red channel paints the open mesh border at full value |
 | 0.91.1 | Option to clear unchecked channels to 0 |

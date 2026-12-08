@@ -34,6 +34,18 @@ from bpy_extras import view3d_utils
 
 from .vcm_globals import *
 from .vcm_helpers import *
+import numpy as np
+from .vcm_meshdata import (
+    selected_face_mask,
+    mesh_face_islands,
+    island_loop_indices,
+    mesh_arrays,
+    edge_vertices,
+    paint_vertex_mask,
+    read_corner_colors,
+    write_corner_colors,
+    smooth_vertex_values,
+)
 
 
 def get_builtin_shader(shader_name):
@@ -111,14 +123,38 @@ class VERTEXCOLORMASTER_OT_Gradient(bpy.types.Operator):
         default=False
     )
 
+    # Stored with the operator so the Redo panel can recompute the gradient
+    # without the mouse or the 3D view region (the Redo panel runs in its own region).
+    start_point: FloatVectorProperty(size=2, options={'HIDDEN', 'SKIP_SAVE'})
+    end_point: FloatVectorProperty(size=2, options={'HIDDEN', 'SKIP_SAVE'})
+    region_size: FloatVectorProperty(size=2, options={'HIDDEN', 'SKIP_SAVE'})
+    view_matrix: FloatVectorProperty(size=16, options={'HIDDEN', 'SKIP_SAVE'})
+    has_line: BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'})
+
+    def store_view(self, context):
+        region = context.region
+        rv3d = context.region_data
+        m = rv3d.perspective_matrix
+        self.view_matrix = [m[i][j] for i in range(4) for j in range(4)]
+        self.region_size = (region.width, region.height)
+
+    def project(self, co_world, persmat, half_w, half_h):
+        """Same math as view3d_utils.location_3d_to_region_2d, with stored view data."""
+        prj = persmat @ Vector((co_world[0], co_world[1], co_world[2], 1.0))
+        if prj.w <= 0.0:
+            return None
+        return Vector((half_w + half_w * (prj.x / prj.w), half_h + half_h * (prj.y / prj.w)))
+
     @classmethod
     def poll(cls, context):
         obj = context.active_object
         return obj is not None and obj.mode == 'VERTEX_PAINT' and obj.type == 'MESH'
 
     def paintVerts(self, context, start_point, end_point, start_color, end_color, circular_gradient=False, use_hue_blend=False):
-        region = context.region
-        rv3d = context.region_data
+        vm = self.view_matrix
+        persmat = Matrix((vm[0:4], vm[4:8], vm[8:12], vm[12:16]))
+        half_w = self.region_size[0] * 0.5
+        half_h = self.region_size[1] * 0.5
 
         obj = context.active_object
         mesh = obj.data
@@ -137,12 +173,12 @@ class VERTEXCOLORMASTER_OT_Gradient(bpy.types.Operator):
         if mesh.use_paint_mask_vertex:
             for v in bm.verts:
                 if v.select:
-                    co_2d = view3d_utils.location_3d_to_region_2d(region, rv3d, obj.matrix_world @ v.co)
+                    co_2d = self.project(obj.matrix_world @ v.co, persmat, half_w, half_h)
                     if co_2d is not None:
                         vertex_data.append((v, co_2d))
         else:
             for v in bm.verts:
-                co_2d = view3d_utils.location_3d_to_region_2d(region, rv3d, obj.matrix_world @ v.co)
+                co_2d = self.project(obj.matrix_world @ v.co, persmat, half_w, half_h)
                 if co_2d is not None:
                     vertex_data.append((v, co_2d))
 
@@ -282,26 +318,11 @@ class VERTEXCOLORMASTER_OT_Gradient(bpy.types.Operator):
                     bpy.types.SpaceView3D.draw_handler_remove(self._handle, 'WINDOW')
                     self._handle = None
 
-                    start_color = line_params["colors"][0]
-                    end_color = line_params["colors"][1]
-                    active_attr = get_active_color_attribute(context.active_object.data)
-                    isolate = get_isolated_channel_ids(active_attr)
-                    use_hue_blend = self.use_hue_blend
-                    if isolate is not None:
-                        start_color = [rgb_to_luminosity(start_color)] * 3
-                        end_color = [rgb_to_luminosity(end_color)] * 3
-                        use_hue_blend = False
-
-                    self.paintVerts(
-                        context,
-                        start_point,
-                        end_point,
-                        start_color,
-                        end_color,
-                        self.circular_gradient,
-                        use_hue_blend,
-                    )
-                    return {'FINISHED'}
+                    self.start_point = (start_point.x, start_point.y)
+                    self.end_point = (end_point.x, end_point.y)
+                    self.store_view(context)
+                    self.has_line = True
+                    return self.execute(context)
 
         if event.type in {'MIDDLEMOUSE', 'WHEELUPMOUSE', 'WHEELDOWNMOUSE'}:
             return {'PASS_THROUGH'}
@@ -315,12 +336,12 @@ class VERTEXCOLORMASTER_OT_Gradient(bpy.types.Operator):
         return {'RUNNING_MODAL'}
 
     def execute(self, context):
-        if not hasattr(self, "line_params"):
+        if not self.has_line:
             return {'CANCELLED'}
-        start_point = self.line_params["coords"][0]
-        end_point = self.line_params["coords"][1]
-        start_color = self.start_color
-        end_color = self.end_color
+        start_point = Vector(self.start_point).to_3d()
+        end_point = Vector(self.end_point).to_3d()
+        start_color = list(self.start_color)
+        end_color = list(self.end_color)
 
         active_attr = get_active_color_attribute(context.active_object.data)
         isolate = get_isolated_channel_ids(active_attr)
@@ -418,20 +439,11 @@ class VERTEXCOLORMASTER_OT_RandomizeMeshIslandColors(bpy.types.Operator):
         if active_attr is None:
             active_attr = create_color_attribute(mesh, name="Attribute")
         active_attr = ensure_corner_domain_for_paint(mesh, active_attr)
-        target_name = active_attr.name
         isolate = get_isolated_channel_ids(active_attr)
 
-        bpy.ops.object.mode_set(mode='EDIT', toggle=False)
-        bm = bmesh.from_edit_mesh(mesh)
-        bm.faces.ensure_lookup_table()
-
-        color_layer = bm.loops.layers.color.get(target_name) or bm.loops.layers.color.active
-        if color_layer is None:
-            color_layer = bm.loops.layers.color.new(target_name)
-
-        selected_faces = [f for f in bm.faces if f.select]
-        faces = selected_faces if (mesh.use_paint_mask or mesh.use_paint_mask_vertex) else list(bm.faces)
-        mesh_islands = find_mesh_islands_bmesh(bm, faces)
+        # Direct mesh data access: no Edit Mode round trip, so the Redo panel works.
+        mesh_islands, poly_start, poly_total = mesh_face_islands(mesh, selected_face_mask(mesh))
+        colors, prop = read_corner_colors(active_attr, len(mesh.loops))
 
         island_colors = {}
         separationDiff = 1.0 if len(mesh_islands) == 0 else 1.0 / len(mesh_islands)
@@ -466,17 +478,12 @@ class VERTEXCOLORMASTER_OT_RandomizeMeshIslandColors(bpy.types.Operator):
                         color.s = random.random() if self.randomize_saturation else self.base_saturation
                         color.v = random.random() if self.randomize_value else self.base_value
 
-            for face in island:
-                for loop in face.loops:
-                    new_color = loop[color_layer]
-                    new_color[0] = color.r
-                    new_color[1] = color.g
-                    new_color[2] = color.b
-                    loop[color_layer] = new_color
+            L = island_loop_indices(island, poly_start, poly_total)
+            colors[L, 0] = color.r
+            colors[L, 1] = color.g
+            colors[L, 2] = color.b
 
-        bmesh.update_edit_mesh(mesh)
-        bm.free()
-        bpy.ops.object.mode_set(mode='VERTEX_PAINT', toggle=False)
+        write_corner_colors(mesh, active_attr, colors, prop)
 
         return {'FINISHED'}
 
@@ -577,24 +584,32 @@ class VERTEXCOLORMASTER_OT_BlurChannel(bpy.types.Operator):
             self.report({'ERROR'}, "Blur only works with an isolated channel")
             return {'CANCELLED'}
 
-        vgroup_id = 'vcm_temp_weights'
-        vgroup = obj.vertex_groups.new(name=vgroup_id)
-        obj.vertex_groups.active_index = vgroup.index
-
+        # Smooth the channel directly on vertex values (same math as Blender's
+        # 'Smooth Vertex Weights'); no Weight Paint round trip, no temp vertex group,
+        # so the Redo panel works.
+        vcol = ensure_corner_domain_for_paint(mesh, vcol)
         channel_idx = channel_id_to_idx(isolate[1])
-        color_to_weights(obj, vcol, channel_idx, vgroup.index)
+        loop_vert, _le, _lp, _ps, _pt = mesh_arrays(mesh)
+        n_verts = len(mesh.vertices)
+        colors, prop = read_corner_colors(vcol, len(mesh.loops))
 
-        bpy.ops.object.mode_set(mode='WEIGHT_PAINT', toggle=False)
-        bpy.ops.object.vertex_group_smooth(
-            group_select_mode='ACTIVE',
-            factor=self.factor,
-            repeat=self.iterations,
-            expand=self.expand
+        # per-vertex value = average of its face corners (as color_to_weights did)
+        acc = np.bincount(loop_vert, weights=colors[:, channel_idx], minlength=n_verts)
+        cnt = np.bincount(loop_vert, minlength=n_verts)
+        values = np.where(cnt > 0, acc / np.maximum(cnt, 1), 0.0)
+
+        values = smooth_vertex_values(
+            values, edge_vertices(mesh),
+            factor=self.factor, iterations=self.iterations, expand=self.expand,
+            vert_mask=paint_vertex_mask(mesh),
         )
-        bpy.ops.object.mode_set(mode='VERTEX_PAINT', toggle=False)
 
-        weights_to_color(mesh, vgroup.index, vcol, channel_idx, all_channels=True)
-        obj.vertex_groups.remove(vgroup)
+        # write back to all RGB channels of the isolated layer (as weights_to_color did)
+        v = values[loop_vert]
+        colors[:, 0] = v
+        colors[:, 1] = v
+        colors[:, 2] = v
+        write_corner_colors(mesh, vcol, colors, prop)
 
         return {'FINISHED'}
 
@@ -853,6 +868,26 @@ class VERTEXCOLORMASTER_OT_Fill(bpy.types.Operator):
     fill_with_color: BoolProperty(name="Fill with Color", default=False)
     fill_color: FloatVectorProperty(name="Fill Color", subtype='COLOR', default=[1.0, 1.0, 1.0])
 
+    active_channels: EnumProperty(
+        name="Channels",
+        items=channel_items,
+        description="Channels to affect (taken from the panel's Active Channels when the tool runs)",
+        default={'R', 'G', 'B'},
+        # SKIP_SAVE: never reuse the channels of a previous run, always start from the panel
+        options={'ENUM_FLAG', 'SKIP_SAVE'},
+    )
+
+    def resolve_channels(self, context, isolate_mode):
+        """
+        First run: copy the panel's Active Channels into this operator, so the Redo panel
+        replays (and can change) exactly the channels that were used.
+        """
+        if isolate_mode:
+            return {'R', 'G', 'B'}
+        if not self.properties.is_property_set("active_channels"):
+            self.active_channels = context.scene.vertex_color_master_settings.active_channels
+        return self.active_channels
+
     @classmethod
     def poll(cls, context):
         obj = context.active_object
@@ -867,13 +902,13 @@ class VERTEXCOLORMASTER_OT_Fill(bpy.types.Operator):
 
         isolate_mode = get_isolated_channel_ids(vcol) is not None
 
+        active_channels = self.resolve_channels(context, isolate_mode)
         if self.fill_with_color or isolate_mode:
-            active_channels = ['R', 'G', 'B']
             color = [self.value] * 4 if isolate_mode else list(self.fill_color) + [1.0]
-            fill_selected(mesh, vcol, color, active_channels)
+            fill_selected(mesh, vcol, color, ['R', 'G', 'B'])
         else:
             color = [self.value] * 4
-            fill_selected(mesh, vcol, color, settings.active_channels)
+            fill_selected(mesh, vcol, color, active_channels)
 
         return {'FINISHED'}
 
@@ -883,6 +918,9 @@ class VERTEXCOLORMASTER_OT_Fill(bpy.types.Operator):
         layout.prop(self, 'fill_with_color')
         if self.fill_with_color:
             layout.prop(self, 'fill_color', text="")
+        else:
+            row = layout.row(align=True)
+            row.prop(self, 'active_channels', expand=True)
 
 
 class VERTEXCOLORMASTER_OT_Invert(bpy.types.Operator):
@@ -890,6 +928,26 @@ class VERTEXCOLORMASTER_OT_Invert(bpy.types.Operator):
     bl_idname = 'vertexcolormaster.invert'
     bl_label = 'VCM Invert'
     bl_options = {'REGISTER', 'UNDO'}
+
+    active_channels: EnumProperty(
+        name="Channels",
+        items=channel_items,
+        description="Channels to affect (taken from the panel's Active Channels when the tool runs)",
+        default={'R', 'G', 'B'},
+        # SKIP_SAVE: never reuse the channels of a previous run, always start from the panel
+        options={'ENUM_FLAG', 'SKIP_SAVE'},
+    )
+
+    def resolve_channels(self, context, isolate_mode):
+        """
+        First run: copy the panel's Active Channels into this operator, so the Redo panel
+        replays (and can change) exactly the channels that were used.
+        """
+        if isolate_mode:
+            return {'R', 'G', 'B'}
+        if not self.properties.is_property_set("active_channels"):
+            self.active_channels = context.scene.vertex_color_master_settings.active_channels
+        return self.active_channels
 
     @classmethod
     def poll(cls, context):
@@ -902,7 +960,7 @@ class VERTEXCOLORMASTER_OT_Invert(bpy.types.Operator):
         vcol = get_active_color_attribute(mesh)
         if vcol is None:
             vcol = create_color_attribute(mesh, name="Attribute")
-        active_channels = settings.active_channels if get_isolated_channel_ids(vcol) is None else ['R', 'G', 'B']
+        active_channels = self.resolve_channels(context, get_isolated_channel_ids(vcol) is not None)
 
         invert_selected(mesh, vcol, active_channels)
         return {'FINISHED'}
@@ -915,6 +973,26 @@ class VERTEXCOLORMASTER_OT_Posterize(bpy.types.Operator):
     bl_options = {'REGISTER', 'UNDO'}
 
     steps: IntProperty(name="Steps", default=2, min=2, max=256)
+
+    active_channels: EnumProperty(
+        name="Channels",
+        items=channel_items,
+        description="Channels to affect (taken from the panel's Active Channels when the tool runs)",
+        default={'R', 'G', 'B'},
+        # SKIP_SAVE: never reuse the channels of a previous run, always start from the panel
+        options={'ENUM_FLAG', 'SKIP_SAVE'},
+    )
+
+    def resolve_channels(self, context, isolate_mode):
+        """
+        First run: copy the panel's Active Channels into this operator, so the Redo panel
+        replays (and can change) exactly the channels that were used.
+        """
+        if isolate_mode:
+            return {'R', 'G', 'B'}
+        if not self.properties.is_property_set("active_channels"):
+            self.active_channels = context.scene.vertex_color_master_settings.active_channels
+        return self.active_channels
 
     @classmethod
     def poll(cls, context):
@@ -929,7 +1007,7 @@ class VERTEXCOLORMASTER_OT_Posterize(bpy.types.Operator):
         vcol = get_active_color_attribute(mesh)
         if vcol is None:
             vcol = create_color_attribute(mesh, name="Attribute")
-        active_channels = settings.active_channels if get_isolated_channel_ids(vcol) is None else ['R', 'G', 'B']
+        active_channels = self.resolve_channels(context, get_isolated_channel_ids(vcol) is not None)
 
         posterize_selected(mesh, vcol, steps, active_channels)
         return {'FINISHED'}
