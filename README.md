@@ -8,8 +8,6 @@ It has two goals:
 1. **Keep VCM working on current Blender.** Update the add-on to Blender's color attribute system and extension format so it runs on Blender 4.2+ (targeting 5.3).
 2. **Help with CryEngine asset vertex color work.** Add tools that automate the vertex color setups CryEngine expects, starting with vegetation **Detail Bending**.
 
-![CryEngine Detail Bending in Vertex Color Master Adv CE](README_img/vcm_adv_ce_detail_bending.gif)
-
 > For documentation of the original VCM tools (channel isolation, data transfer, gradients, pie menu, etc.), please refer to the [original project page](https://github.com/andyp123/blender_vertex_color_master). This README only covers what this fork changes and adds.
 
 ---
@@ -33,6 +31,9 @@ This fork keeps the original VCM workflow intact and adds CryEngine-focused auto
 - Targets **Blender 5.3**, minimum **Blender 4.2**.
 
 ### CryEngine Detail Bending (new)
+
+<img src="README_img/vcm_adv_ce_detail_bending.gif" width="802" alt="CryEngine Detail Bending in Vertex Color Master Adv CE">
+
 CryEngine vegetation uses vertex colors to drive Detail Bending:
 
 | Channel | Purpose in CryEngine | What the tool paints |
