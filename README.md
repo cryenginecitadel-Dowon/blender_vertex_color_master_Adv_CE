@@ -59,7 +59,16 @@ CryEngine vegetation uses vertex colors to drive Detail Bending:
 - **Exact byte values:** a painted 1.0 is stored as exactly 255, so the engine reads what you painted.
 - Works with paint masks, an optional stem vertex group, and the Redo panel for live tuning.
 
-You'll find it in the **VCM** sidebar tab in Vertex Paint mode, under **CryEngine Detail Bending**. Use *Auto Paint RGB* for a full setup, or *R Edge / G Phase / B Bend* to re-paint a single channel.
+You'll find it in the **VCM** sidebar tab in Vertex Paint mode, in its own **CryEngine Option** panel (kept apart from the original VCM tools) under **Detail Bending**. Use *Auto Paint RGB* for a full setup, or *R Edge / G Phase / B Bend* to re-paint a single channel.
+
+### New general vertex color tools
+Added to the main **Vertex Color Master** panel (*Misc Operations*), useful for any asset:
+
+- **Ambient Occlusion**: computes AO per vertex with ray casts on the mesh (no render bake) and writes it to the active channels, e.g. RGB, or Alpha only. *Two Sided* mode handles thin leaves and cards. Samples, distance, strength, gamma and smoothing can be tuned in the Redo panel.
+- **Gradient from Selection**: 0 at the selected vertices → 1 at the farthest vertex, measured *along the surface* (follows stems and branches) or in a straight line. Handy for root-to-tip gradients.
+- **Bake to Texture**: bakes vertex colors to images in UV space, as grayscale images per channel and/or one RGBA image. Values are copied exactly (255 stays 255), with padding and options for overlapping UV shells. Images can also be saved as PNG.
+
+The panel title shows the installed version (e.g. *Vertex Color Master v0.94.0*).
 
 ---
 
@@ -84,6 +93,7 @@ Feedback and issue reports from CryEngine artists are very welcome.
 
 | Version | Changes |
 |---|---|
+| 0.94.0 | CryEngine Option panel, Ambient Occlusion, Gradient from Selection, Bake to Texture, version in panel title |
 | 0.93.0 | Blender 5.x Unified Color support, undo-safe Isolate brush colors, brush asset switching for Mix / Add / Sub / Blur |
 | 0.92.0 | Redo panel fixes: gradient, island colors, channel blur, Fill / Invert / Posterize channels |
 | 0.91.3 | Split leaves are detected automatically; the red channel method is chosen per leaf |

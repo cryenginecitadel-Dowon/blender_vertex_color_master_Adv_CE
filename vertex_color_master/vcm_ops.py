@@ -26,6 +26,7 @@ from bpy.props import (
     FloatProperty,
     FloatVectorProperty,
     IntProperty,
+    StringProperty,
 )
 from mathutils import Color, Vector, Matrix
 import gpu
@@ -45,6 +46,10 @@ from .vcm_meshdata import (
     read_corner_colors,
     write_corner_colors,
     smooth_vertex_values,
+    vertex_ambient_occlusion,
+    selection_gradient_values,
+    rasterize_uv_triangles,
+    dilate,
 )
 
 
@@ -1297,4 +1302,364 @@ class VERTEXCOLORMASTER_OT_FlipBrushColors(bpy.types.Operator):
             brush.color = brush.secondary_color
             brush.secondary_color = color
 
+        return {'FINISHED'}
+
+
+def _channels_for_write(op, context, isolate_mode):
+    """Shared by the new tools: stored channels (Redo safe), RGB while isolated."""
+    if isolate_mode:
+        return {'R', 'G', 'B'}
+    if not op.properties.is_property_set("active_channels"):
+        op.active_channels = context.scene.vertex_color_master_settings.active_channels
+    return op.active_channels
+
+
+def _write_vertex_values(mesh, attr, loop_vert, values, channels, loop_mask=None):
+    colors, prop = read_corner_colors(attr, len(mesh.loops))
+    v = values[loop_vert]
+    sel = slice(None) if loop_mask is None else loop_mask
+    for cid in channels:
+        idx = channel_id_to_idx(cid)
+        colors[sel, idx] = v[sel]
+    write_corner_colors(mesh, attr, colors, prop)
+
+
+class VERTEXCOLORMASTER_OT_AmbientOcclusion(bpy.types.Operator):
+    """Compute ambient occlusion per vertex and write it to the active channels (RGB, single channels or Alpha).
+Works directly on the mesh with ray casts, no render bake"""
+    bl_idname = 'vertexcolormaster.ambient_occlusion'
+    bl_label = 'VCM Ambient Occlusion'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    active_channels: EnumProperty(
+        name="Channels",
+        items=channel_items,
+        description="Channels that receive the AO (taken from the panel's Active Channels when the tool runs; "
+                    "ignored in isolate mode)",
+        default={'R', 'G', 'B'},
+        options={'ENUM_FLAG', 'SKIP_SAVE'},
+    )
+    samples: IntProperty(name="Samples", default=32, min=4, max=256,
+                         description="Rays per vertex side. Higher = smoother but slower")
+    distance: FloatProperty(name="Distance", default=0.25, min=0.01, max=2.0,
+                            description="Ray length, relative to the object's size")
+    two_sided: BoolProperty(name="Two Sided", default=True,
+                            description="Test both sides of the surface (thin leaves and cards)")
+    strength: FloatProperty(name="Strength", default=1.0, min=0.0, max=1.0, subtype='FACTOR')
+    gamma: FloatProperty(name="Gamma", default=1.0, min=0.1, max=8.0,
+                         description="Higher = darker occlusion")
+    smooth: IntProperty(name="Smooth", default=1, min=0, max=20,
+                        description="Smoothing iterations over neighbouring vertices")
+    seed: IntProperty(name="Seed", default=1, min=0, max=10000)
+
+    @classmethod
+    def poll(cls, context):
+        obj = context.active_object
+        return obj is not None and obj.mode == 'VERTEX_PAINT' and obj.type == 'MESH'
+
+    def execute(self, context):
+        from mathutils.bvhtree import BVHTree
+
+        obj = context.active_object
+        mesh = obj.data
+        vcol = get_active_color_attribute(mesh)
+        if vcol is None:
+            vcol = create_color_attribute(mesh, name="Attribute")
+        vcol = ensure_corner_domain_for_paint(mesh, vcol)
+        isolate = get_isolated_channel_ids(vcol) is not None
+
+        n_verts = len(mesh.vertices)
+        co = np.empty(n_verts * 3)
+        mesh.vertices.foreach_get('co', co)
+        co = co.reshape(n_verts, 3)
+        normals = np.empty(n_verts * 3)
+        try:
+            mesh.vertex_normals.foreach_get('vector', normals)
+        except AttributeError:
+            mesh.vertices.foreach_get('normal', normals)
+        normals = normals.reshape(n_verts, 3)
+
+        mesh.calc_loop_triangles()
+        n_tris = len(mesh.loop_triangles)
+        tris = np.empty(n_tris * 3, dtype=np.int64)
+        mesh.loop_triangles.foreach_get('vertices', tris)
+        bvh = BVHTree.FromPolygons(co.tolist(), tris.reshape(n_tris, 3).tolist())
+
+        def ray_hit(origin, direction, dist):
+            return bvh.ray_cast(Vector(origin), Vector(direction), dist)[0] is not None
+
+        size = float(np.linalg.norm(co.max(axis=0) - co.min(axis=0))) if n_verts else 0.0
+        vmask = paint_vertex_mask(mesh)
+        ao = vertex_ambient_occlusion(
+            co, normals, ray_hit,
+            samples=self.samples, distance=self.distance * size,
+            two_sided=self.two_sided, seed=self.seed,
+            bias=max(size * 1e-5, 1e-6), vert_mask=vmask,
+        )
+        if self.smooth > 0:
+            ao = smooth_vertex_values(ao, edge_vertices(mesh), factor=0.5,
+                                      iterations=self.smooth, vert_mask=vmask)
+        ao = ao ** self.gamma
+        ao = 1.0 - self.strength * (1.0 - ao)
+
+        loop_vert, _le, _lp, _ps, _pt = mesh_arrays(mesh)
+        loop_mask = None if vmask is None else vmask[loop_vert]
+        channels = _channels_for_write(self, context, isolate)
+        if not channels:
+            self.report({'WARNING'}, "No channel selected")
+            return {'CANCELLED'}
+        _write_vertex_values(mesh, vcol, loop_vert, ao, channels, loop_mask)
+        return {'FINISHED'}
+
+    def draw(self, context):
+        layout = self.layout
+        row = layout.row(align=True)
+        row.prop(self, 'active_channels', expand=True)
+        col = layout.column(align=True)
+        col.prop(self, 'samples')
+        col.prop(self, 'distance')
+        layout.prop(self, 'two_sided')
+        col = layout.column(align=True)
+        col.prop(self, 'strength', slider=True)
+        col.prop(self, 'gamma')
+        col.prop(self, 'smooth')
+        col.prop(self, 'seed')
+
+
+class VERTEXCOLORMASTER_OT_SelectionGradient(bpy.types.Operator):
+    """Gradient from the selected vertices: 0 at the selection, 1 at the farthest vertex.
+Select the start vertices with the vertex (or face) selection mask"""
+    bl_idname = 'vertexcolormaster.selection_gradient'
+    bl_label = 'VCM Gradient from Selection'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    active_channels: EnumProperty(
+        name="Channels",
+        items=channel_items,
+        description="Channels to write (taken from the panel's Active Channels when the tool runs)",
+        default={'R', 'G', 'B'},
+        options={'ENUM_FLAG', 'SKIP_SAVE'},
+    )
+    distance_mode: EnumProperty(
+        name="Distance",
+        items=(
+            ('GEODESIC', "Along Surface", "Distance along the mesh edges (follows stems and branches)"),
+            ('EUCLIDEAN', "Straight Line", "Straight-line distance"),
+        ),
+        default='GEODESIC',
+    )
+    value_min: FloatProperty(name="Start", default=0.0, min=0.0, max=1.0, subtype='FACTOR',
+                             description="Value at the selection")
+    value_max: FloatProperty(name="End", default=1.0, min=0.0, max=1.0, subtype='FACTOR',
+                             description="Value at the farthest vertex")
+    gamma: FloatProperty(name="Gamma", default=1.0, min=0.1, max=8.0)
+
+    @classmethod
+    def poll(cls, context):
+        obj = context.active_object
+        return obj is not None and obj.mode == 'VERTEX_PAINT' and obj.type == 'MESH'
+
+    def draw(self, context):
+        layout = self.layout
+        row = layout.row(align=True)
+        row.prop(self, 'active_channels', expand=True)
+        layout.prop(self, 'distance_mode')
+        row = layout.row(align=True)
+        row.prop(self, 'value_min', slider=True)
+        row.prop(self, 'value_max', slider=True)
+        layout.prop(self, 'gamma')
+
+    def execute(self, context):
+        obj = context.active_object
+        mesh = obj.data
+        vcol = get_active_color_attribute(mesh)
+        if vcol is None:
+            vcol = create_color_attribute(mesh, name="Attribute")
+        vcol = ensure_corner_domain_for_paint(mesh, vcol)
+        channels = _channels_for_write(self, context, get_isolated_channel_ids(vcol) is not None)
+
+        n_verts = len(mesh.vertices)
+        loop_vert, _le, loop_poly, _ps, _pt = mesh_arrays(mesh)
+        if mesh.use_paint_mask:
+            fsel = np.empty(len(mesh.polygons), dtype=bool)
+            mesh.polygons.foreach_get('select', fsel)
+            src = np.zeros(n_verts, dtype=bool)
+            src[loop_vert[fsel[loop_poly]]] = True
+        else:
+            src = np.empty(n_verts, dtype=bool)
+            mesh.vertices.foreach_get('select', src)
+        sources = np.nonzero(src)[0]
+        if len(sources) == 0 or len(sources) == n_verts:
+            self.report({'ERROR'}, "Select the start vertices first (vertex or face selection mask)")
+            return {'CANCELLED'}
+
+        co = np.empty(n_verts * 3)
+        mesh.vertices.foreach_get('co', co)
+        co = co.reshape(n_verts, 3)
+        t = selection_gradient_values(co, edge_vertices(mesh), sources,
+                                      mode=self.distance_mode, gamma=self.gamma)
+        values = self.value_min + t * (self.value_max - self.value_min)
+        _write_vertex_values(mesh, vcol, loop_vert, values, channels)
+        return {'FINISHED'}
+
+
+def _uv_layer_items(self, context):
+    obj = context.active_object if context else None
+    items = [('__ACTIVE__', "Active UV Map", "")]
+    if obj is not None and obj.type == 'MESH':
+        items += [(uv.name, uv.name, "") for uv in obj.data.uv_layers]
+    return items
+
+
+class VERTEXCOLORMASTER_OT_BakeToTexture(bpy.types.Operator):
+    """Bake vertex colors to images in UV space (per channel grayscale and/or RGBA).
+Stored values are copied as they are (255 stays 255), no render bake"""
+    bl_idname = 'vertexcolormaster.bake_to_texture'
+    bl_label = 'VCM Bake to Texture'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    output: EnumProperty(
+        name="Output",
+        items=(
+            ('BOTH', "Channels + RGBA", "One grayscale image per channel and one RGBA image"),
+            ('CHANNELS', "Channels", "One grayscale image per channel"),
+            ('RGBA', "RGBA", "One RGBA image"),
+        ),
+        default='BOTH',
+    )
+    channels: EnumProperty(
+        name="Channels",
+        items=channel_items,
+        options={'ENUM_FLAG'},
+        default={'R', 'G', 'B'},
+        description="Channels baked to separate grayscale images",
+    )
+    resolution: EnumProperty(
+        name="Resolution",
+        items=(('512', "512", ""), ('1024', "1024", ""), ('2048', "2048", ""), ('4096', "4096", "")),
+        default='1024',
+    )
+    uv_map: EnumProperty(name="UV Map", items=_uv_layer_items)
+    overlap: EnumProperty(
+        name="Overlapping UVs",
+        items=(
+            ('LAST', "Last", "Later faces overwrite earlier ones"),
+            ('AVERAGE', "Average", "Average all faces that share the same UV space"),
+            ('MAX', "Max", "Keep the highest value"),
+        ),
+        default='LAST',
+        description="How to combine faces that share the same UV area (e.g. leaves on one UV shell)",
+    )
+    padding: IntProperty(name="Padding", default=4, min=0, max=64,
+                         description="Grow colors this many pixels past the UV shell borders")
+    name_prefix: StringProperty(
+        name="Name",
+        default="",
+        description="Image name prefix (empty: '<Object>_VertexColor'). Suffix _R/_G/_B/_A/_RGBA is added",
+    )
+    save_png: BoolProperty(name="Save PNG", default=False,
+                           description="Also save the images as PNG next to the .blend file")
+
+    @classmethod
+    def poll(cls, context):
+        obj = context.active_object
+        return obj is not None and obj.type == 'MESH' and obj.mode in {'VERTEX_PAINT', 'OBJECT'}
+
+    def draw(self, context):
+        layout = self.layout
+        layout.prop(self, 'output')
+        if self.output in {'BOTH', 'CHANNELS'}:
+            row = layout.row(align=True)
+            row.prop(self, 'channels', expand=True)
+        col = layout.column(align=True)
+        col.prop(self, 'resolution')
+        col.prop(self, 'uv_map')
+        col.prop(self, 'overlap')
+        col.prop(self, 'padding')
+        layout.prop(self, 'name_prefix')
+        layout.prop(self, 'save_png')
+
+    def _store_image(self, name, w, h, rgba):
+        img = bpy.data.images.get(name)
+        if img is not None and (img.size[0] != w or img.size[1] != h):
+            bpy.data.images.remove(img)
+            img = None
+        if img is None:
+            img = bpy.data.images.new(name, width=w, height=h, alpha=True, float_buffer=False)
+        img.pixels.foreach_set(np.ascontiguousarray(rgba, dtype=np.float32).ravel())
+        img.update()
+        return img
+
+    def execute(self, context):
+        obj = context.active_object
+        mesh = obj.data
+        vcol = get_active_color_attribute(mesh)
+        if vcol is None:
+            self.report({'ERROR'}, "Mesh has no color attribute to bake")
+            return {'CANCELLED'}
+        if not mesh.uv_layers:
+            self.report({'ERROR'}, "Mesh has no UV map")
+            return {'CANCELLED'}
+        uv_layer = mesh.uv_layers.active if self.uv_map in {'', '__ACTIVE__'} else mesh.uv_layers.get(self.uv_map)
+        if uv_layer is None:
+            uv_layer = mesh.uv_layers.active
+
+        n_loops = len(mesh.loops)
+        uvs = np.empty(n_loops * 2)
+        uv_layer.data.foreach_get('uv', uvs)
+        uvs = uvs.reshape(n_loops, 2)
+        if vcol.domain == 'POINT':
+            loop_vert, _le, _lp, _ps, _pt = mesh_arrays(mesh)
+            pts, _prop = read_corner_colors(vcol, len(mesh.vertices))
+            colors = pts[loop_vert]
+        else:
+            colors, _prop = read_corner_colors(vcol, n_loops)
+
+        mesh.calc_loop_triangles()
+        n_tris = len(mesh.loop_triangles)
+        tri_loops = np.empty(n_tris * 3, dtype=np.int64)
+        mesh.loop_triangles.foreach_get('loops', tri_loops)
+        tri_loops = tri_loops.reshape(n_tris, 3)
+
+        size = int(self.resolution)
+        img, filled = rasterize_uv_triangles(uvs, colors.astype(np.float64), tri_loops, (size, size), self.overlap)
+        if self.padding > 0:
+            img, filled = dilate(img, filled, self.padding)
+
+        prefix = self.name_prefix.strip() or "{0}_VertexColor".format(obj.name)
+        made = []
+        if self.output in {'BOTH', 'CHANNELS'}:
+            for cid in valid_channel_ids:
+                if cid not in self.channels:
+                    continue
+                v = img[..., channel_id_to_idx(cid)]
+                rgba = np.stack([v, v, v, np.ones_like(v)], axis=-1)
+                made.append(self._store_image("{0}_{1}".format(prefix, cid), size, size, rgba))
+        if self.output in {'BOTH', 'RGBA'}:
+            made.append(self._store_image("{0}_RGBA".format(prefix), size, size, img))
+
+        if not made:
+            self.report({'WARNING'}, "Nothing to bake: no channel selected")
+            return {'CANCELLED'}
+
+        if self.save_png:
+            folder = bpy.path.abspath("//")
+            if not bpy.data.filepath or not folder:
+                self.report({'WARNING'}, "Save the .blend file first to save PNG images next to it")
+            else:
+                import os
+                for im in made:
+                    im.filepath_raw = os.path.join(folder, im.name + ".png")
+                    im.file_format = 'PNG'
+                    im.save()
+
+        # show the last image in an open Image Editor, if there is one
+        screen = context.screen
+        if screen is not None:
+            for area in screen.areas:
+                if area.type == 'IMAGE_EDITOR':
+                    area.spaces.active.image = made[-1]
+                    break
+
+        self.report({'INFO'}, "Baked: " + ", ".join(im.name for im in made))
         return {'FINISHED'}

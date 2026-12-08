@@ -20,6 +20,7 @@ if "bpy" in locals():
     importlib.reload(vcm_globals)
     importlib.reload(vcm_helpers)
     importlib.reload(vcm_meshdata)
+    importlib.reload(vcm_icons)
     importlib.reload(vcm_main)
     importlib.reload(vcm_menus)
     importlib.reload(vcm_ops)
@@ -30,6 +31,7 @@ import bpy
 from . import vcm_globals
 from . import vcm_helpers
 from . import vcm_meshdata
+from . import vcm_icons
 from . import vcm_main
 from . import vcm_menus
 from . import vcm_ops
@@ -39,7 +41,7 @@ from . import vcm_crybend
 bl_info = {
     "name": "Vertex Color Master",
     "author": "Andrew Palmer (Updated for Blender 5.3)",
-    "version": (0, 93, 0),
+    "version": (0, 94, 0),
     "blender": (5, 3, 0),
     "location": "Vertex Paint | View3D > VCM",
     "description": "Tools for manipulating vertex color / color attribute data (Blender 5.3 compatible).",
@@ -75,7 +77,11 @@ classes = (
     vcm_ops.VERTEXCOLORMASTER_OT_Gradient,
     vcm_ops.VERTEXCOLORMASTER_OT_BlurChannel,
     vcm_crybend.VERTEXCOLORMASTER_OT_CryDetailBending,
+    vcm_ops.VERTEXCOLORMASTER_OT_AmbientOcclusion,
+    vcm_ops.VERTEXCOLORMASTER_OT_SelectionGradient,
+    vcm_ops.VERTEXCOLORMASTER_OT_BakeToTexture,
     vcm_menus.VERTEXCOLORMASTER_PT_MainPanel,
+    vcm_menus.VERTEXCOLORMASTER_PT_CryEngineOption,
     vcm_menus.VERTEXCOLORMASTER_MT_PieMain,
 )
 
@@ -98,6 +104,7 @@ _undo_handlers = (bpy.app.handlers.undo_post, bpy.app.handlers.redo_post)
 
 
 def register():
+    vcm_icons.register()
     for c in classes:
         bpy.utils.register_class(c)
 
@@ -145,6 +152,7 @@ def unregister():
 
     for c in reversed(classes):
         bpy.utils.unregister_class(c)
+    vcm_icons.unregister()
 
 
 if __name__ == '__main__':

@@ -229,3 +229,218 @@ def island_loop_indices(island_faces, poly_start, poly_total):
     if len(island_faces) == 0:
         return np.zeros(0, dtype=np.int64)
     return np.concatenate([np.arange(poly_start[f], poly_start[f] + poly_total[f]) for f in island_faces.tolist()])
+
+
+# ---------------------------------------------------------------------
+# Ambient occlusion (pure numpy + a ray test callback)
+# ---------------------------------------------------------------------
+
+def hemisphere_directions(samples, seed=1):
+    """
+    Cosine weighted directions on the +Z hemisphere (Fibonacci spiral with a
+    seeded rotation), shape (samples, 3).
+    """
+    rng = np.random.default_rng(seed)
+    i = np.arange(samples) + 0.5
+    r = np.sqrt(i / samples)                       # cosine weighting
+    phi = i * np.pi * (3.0 - np.sqrt(5.0)) + rng.uniform(0.0, 2.0 * np.pi)
+    x = r * np.cos(phi)
+    y = r * np.sin(phi)
+    z = np.sqrt(np.maximum(0.0, 1.0 - r * r))
+    return np.stack([x, y, z], axis=1)
+
+
+def tangent_frames(normals):
+    """Orthonormal (t, b, n) per normal."""
+    n = normals / np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-12)
+    helper = np.where(np.abs(n[:, 2:3]) < 0.9, [[0.0, 0.0, 1.0]], [[1.0, 0.0, 0.0]])
+    t = np.cross(helper, n)
+    t /= np.maximum(np.linalg.norm(t, axis=1, keepdims=True), 1e-12)
+    b = np.cross(n, t)
+    return t, b, n
+
+
+def vertex_ambient_occlusion(co, normals, ray_hit, samples=32, distance=1.0,
+                             two_sided=True, seed=1, bias=1e-4, vert_mask=None):
+    """
+    AO per vertex: 1 = open, 0 = fully occluded.
+    ray_hit(origin(3,), direction(3,), max_distance) -> bool
+    two_sided: average the hemispheres on both sides (thin foliage cards).
+    """
+    n_verts = len(co)
+    ao = np.ones(n_verts)
+    if n_verts == 0 or samples <= 0 or distance <= 0.0:
+        return ao
+    local = hemisphere_directions(samples, seed)
+    t, b, n = tangent_frames(np.asarray(normals, dtype=np.float64))
+    sides = (1.0, -1.0) if two_sided else (1.0,)
+    idx = range(n_verts) if vert_mask is None else np.nonzero(vert_mask)[0].tolist()
+    for v in idx:
+        open_rays = 0
+        total = 0
+        for side in sides:
+            nn = n[v] * side
+            tt = t[v] * side
+            dirs = local[:, 0:1] * tt + local[:, 1:2] * b[v] + local[:, 2:3] * nn
+            origin = co[v] + nn * bias
+            for d in dirs:
+                total += 1
+                if not ray_hit(origin, d, distance):
+                    open_rays += 1
+        ao[v] = open_rays / total
+    return ao
+
+
+# ---------------------------------------------------------------------
+# Distance from selected vertices
+# ---------------------------------------------------------------------
+
+def geodesic_distance(co, edges, sources):
+    """Shortest path length along edges from any source vertex (inf if unreachable)."""
+    import heapq
+    n = len(co)
+    dist = np.full(n, np.inf)
+    if len(sources) == 0:
+        return dist
+    a = edges[:, 0]
+    b = edges[:, 1]
+    w = np.linalg.norm(co[a] - co[b], axis=1)
+    adj = [[] for _ in range(n)]
+    for i, j, l in zip(a.tolist(), b.tolist(), w.tolist()):
+        adj[i].append((j, l))
+        adj[j].append((i, l))
+    heap = []
+    for s in np.asarray(sources).tolist():
+        dist[s] = 0.0
+        heap.append((0.0, s))
+    heapq.heapify(heap)
+    while heap:
+        d, v = heapq.heappop(heap)
+        if d > dist[v]:
+            continue
+        for u, l in adj[v]:
+            nd = d + l
+            if nd < dist[u]:
+                dist[u] = nd
+                heapq.heappush(heap, (nd, u))
+    return dist
+
+
+def euclidean_distance(co, sources, chunk=4096):
+    """Straight-line distance to the nearest source vertex."""
+    n = len(co)
+    out = np.full(n, np.inf)
+    src = co[np.asarray(sources)]
+    if len(src) == 0:
+        return out
+    for i in range(0, n, chunk):
+        d = np.linalg.norm(co[i:i + chunk, None, :] - src[None, :, :], axis=2)
+        out[i:i + chunk] = d.min(axis=1)
+    return out
+
+
+def selection_gradient_values(co, edges, sources, mode='GEODESIC', gamma=1.0, invert=False):
+    """
+    0 at the selected vertices -> 1 at the farthest vertex.
+    GEODESIC follows the surface; parts not connected to the selection fall back
+    to straight-line distance so they still get a value.
+    """
+    if mode == 'GEODESIC':
+        d = geodesic_distance(co, edges, sources)
+        far = ~np.isfinite(d)
+        if np.any(far):
+            d[far] = euclidean_distance(co, sources)[far]
+    else:
+        d = euclidean_distance(co, sources)
+    finite = np.isfinite(d)
+    dmax = d[finite].max() if np.any(finite) else 0.0
+    t = np.where(finite, d / dmax, 1.0) if dmax > 1e-12 else np.zeros(len(co))
+    t = np.clip(t, 0.0, 1.0) ** max(gamma, 1e-3)
+    return 1.0 - t if invert else t
+
+
+# ---------------------------------------------------------------------
+# Bake to texture: rasterize UV triangles (pure numpy)
+# ---------------------------------------------------------------------
+
+def rasterize_uv_triangles(uvs, values, tri_loops, size, overlap='LAST'):
+    """
+    uvs       : (L, 2) UV per loop
+    values    : (L, C) value per loop (e.g. RGBA)
+    tri_loops : (T, 3) loop indices per triangle
+    size      : (width, height)
+    overlap   : 'LAST' | 'AVERAGE' | 'MAX' for overlapping UV shells
+    Returns (image (H, W, C) float, filled (H, W) bool). Row 0 is the bottom (V = 0).
+    """
+    w, h = int(size[0]), int(size[1])
+    c = values.shape[1]
+    img = np.zeros((h, w, c), dtype=np.float64)
+    cnt = np.zeros((h, w), dtype=np.int32)
+    filled = np.zeros((h, w), dtype=bool)
+    px = uvs[:, 0] * w - 0.5          # pixel centres at (i + 0.5) / w
+    py = uvs[:, 1] * h - 0.5
+    eps = 1e-7
+
+    for t in tri_loops:
+        x = px[t]
+        y = py[t]
+        x0 = max(int(np.floor(x.min())), 0)
+        x1 = min(int(np.ceil(x.max())), w - 1)
+        y0 = max(int(np.floor(y.min())), 0)
+        y1 = min(int(np.ceil(y.max())), h - 1)
+        if x0 > x1 or y0 > y1:
+            continue
+        det = (y[1] - y[2]) * (x[0] - x[2]) + (x[2] - x[1]) * (y[0] - y[2])
+        if abs(det) < 1e-12:
+            continue
+        gx, gy = np.meshgrid(np.arange(x0, x1 + 1), np.arange(y0, y1 + 1))
+        l0 = ((y[1] - y[2]) * (gx - x[2]) + (x[2] - x[1]) * (gy - y[2])) / det
+        l1 = ((y[2] - y[0]) * (gx - x[2]) + (x[0] - x[2]) * (gy - y[2])) / det
+        l2 = 1.0 - l0 - l1
+        inside = (l0 >= -eps) & (l1 >= -eps) & (l2 >= -eps)
+        if not np.any(inside):
+            continue
+        col = (l0[..., None] * values[t[0]] + l1[..., None] * values[t[1]] + l2[..., None] * values[t[2]])
+        sub = img[y0:y1 + 1, x0:x1 + 1]
+        if overlap == 'AVERAGE':
+            sub[inside] += col[inside]
+            cnt[y0:y1 + 1, x0:x1 + 1][inside] += 1
+        elif overlap == 'MAX':
+            fsub = filled[y0:y1 + 1, x0:x1 + 1]
+            sub[inside] = np.where(fsub[inside][:, None], np.maximum(sub[inside], col[inside]), col[inside])
+        else:
+            sub[inside] = col[inside]
+        filled[y0:y1 + 1, x0:x1 + 1] |= inside
+
+    if overlap == 'AVERAGE':
+        img[filled] /= cnt[filled][:, None]
+    return np.clip(img, 0.0, 1.0), filled
+
+
+def dilate(img, filled, iterations):
+    """Grow filled pixels outward (padding), averaging filled 4-neighbours."""
+    img = img.copy()
+    filled = filled.copy()
+    for _ in range(max(0, int(iterations))):
+        acc = np.zeros_like(img)
+        n = np.zeros(filled.shape, dtype=np.int32)
+        for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            f = np.roll(filled, (dy, dx), axis=(0, 1))
+            v = np.roll(img, (dy, dx), axis=(0, 1))
+            # no wrap-around at the borders
+            if dy == 1:
+                f[0, :] = False
+            elif dy == -1:
+                f[-1, :] = False
+            if dx == 1:
+                f[:, 0] = False
+            elif dx == -1:
+                f[:, -1] = False
+            acc[f] += v[f]
+            n += f
+        grow = (~filled) & (n > 0)
+        if not np.any(grow):
+            break
+        img[grow] = acc[grow] / n[grow][:, None]
+        filled |= grow
+    return img, filled

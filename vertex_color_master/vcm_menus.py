@@ -19,6 +19,7 @@ import bpy
 from bpy.types import Menu
 
 from .vcm_globals import *
+from .vcm_icons import icon_id
 from .vcm_helpers import (
     get_active_color_attribute,
     get_isolated_channel_ids,
@@ -27,9 +28,24 @@ from .vcm_helpers import (
 )
 
 
+def _addon_version():
+    """Version string from blender_manifest.toml (single source of truth)."""
+    try:
+        import os
+        import tomllib
+        path = os.path.join(os.path.dirname(__file__), "blender_manifest.toml")
+        with open(path, "rb") as f:
+            return tomllib.load(f).get("version", "")
+    except Exception:
+        return ""
+
+
+_VERSION = _addon_version()
+
+
 class VERTEXCOLORMASTER_PT_MainPanel(bpy.types.Panel):
     """Add-on for working with vertex color data"""
-    bl_label = 'Vertex Color Master'
+    bl_label = 'Vertex Color Master v{0}'.format(_VERSION) if _VERSION else 'Vertex Color Master'
     bl_idname = 'VERTEXCOLORMASTER_PT_MainPanel'
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
@@ -68,8 +84,6 @@ class VERTEXCOLORMASTER_PT_MainPanel(bpy.types.Panel):
         draw_src_dst_operations(context, layout, obj, settings)
         layout.separator()
         draw_misc_operations(context, layout, obj, settings)
-        layout.separator()
-        draw_cry_detail_bending(context, layout, obj, settings)
 
     def draw_isolate_mode_layout(self, context, obj, vcol_id, channel_id, settings):
         layout = self.layout
@@ -89,6 +103,33 @@ class VERTEXCOLORMASTER_PT_MainPanel(bpy.types.Panel):
         draw_active_channel_operations(context, layout, obj, settings, mode='ISOLATE')
         layout.separator()
         draw_misc_operations(context, layout, obj, settings, mode='ISOLATE')
+
+
+class VERTEXCOLORMASTER_PT_CryEngineOption(bpy.types.Panel):
+    """CryEngine specific vertex color tools (kept apart from the original VCM tools)"""
+    bl_label = 'CryEngine Option'
+    bl_idname = 'VERTEXCOLORMASTER_PT_CryEngineOption'
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = 'VCM'
+    bl_context = 'vertexpaint'
+
+    def draw(self, context):
+        layout = self.layout
+        obj = context.active_object
+        settings = context.scene.vertex_color_master_settings
+
+        if obj is None or obj.type != 'MESH':
+            layout.label(text="No active mesh object")
+            return
+
+        active_attr = get_active_color_attribute(obj.data)
+        if get_isolated_channel_ids(active_attr) is not None:
+            layout.label(text="Apply or Discard the isolated", icon='INFO')
+            layout.label(text="channel to use these tools.")
+            return
+
+        draw_cry_detail_bending(context, layout, obj, settings)
 
 
 class VERTEXCOLORMASTER_MT_PieMain(Menu):
@@ -341,12 +382,20 @@ def draw_misc_operations(context, layout, obj, settings, mode='STANDARD', pie=Fa
     row.operator('vertexcolormaster.gradient', text="Linear Gradient").circular_gradient = False
     row = col.row(align=True)
     row.operator('vertexcolormaster.gradient', text="Circular Gradient").circular_gradient = True
+    row = col.row(align=True)
+    row.operator('vertexcolormaster.selection_gradient', text="Gradient from Selection")
+
+    col = layout.column(align=True)
+    row = col.row(align=True)
+    row.operator('vertexcolormaster.ambient_occlusion', text="Ambient Occlusion")
+    row = col.row(align=True)
+    row.operator('vertexcolormaster.bake_to_texture', text="Bake to Texture", icon_value=icon_id('bake'))
 
 
 def draw_cry_detail_bending(context, layout, obj, settings):
     col = layout.column(align=True)
     row = col.row()
-    row.label(text="CryEngine Detail Bending")
+    row.label(text="Detail Bending")
 
     op_id = 'vertexcolormaster.cry_detail_bending'
     col = layout.column(align=True)
