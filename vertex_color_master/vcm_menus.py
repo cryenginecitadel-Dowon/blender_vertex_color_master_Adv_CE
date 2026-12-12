@@ -106,13 +106,18 @@ class VERTEXCOLORMASTER_PT_MainPanel(bpy.types.Panel):
 
 
 class VERTEXCOLORMASTER_PT_CryEngineOption(bpy.types.Panel):
-    """CryEngine specific vertex color tools (kept apart from the original VCM tools)"""
+    """CryEngine specific vertex color and vegetation setup tools (kept apart from the original VCM tools)"""
     bl_label = 'CryEngine Option'
     bl_idname = 'VERTEXCOLORMASTER_PT_CryEngineOption'
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
     bl_category = 'VCM'
-    bl_context = 'vertexpaint'
+
+    @classmethod
+    def poll(cls, context):
+        obj = context.active_object
+        return (obj is not None and obj.type == 'MESH'
+                and obj.mode in {'VERTEX_PAINT', 'OBJECT'})
 
     def draw(self, context):
         layout = self.layout
@@ -129,7 +134,13 @@ class VERTEXCOLORMASTER_PT_CryEngineOption(bpy.types.Panel):
             layout.label(text="channel to use these tools.")
             return
 
+        draw_cry_grass_patch(context, layout, obj, settings)
+        layout.separator()
+        draw_cry_merged_mesh(context, layout, obj, settings)
+        layout.separator()
         draw_cry_detail_bending(context, layout, obj, settings)
+        layout.separator()
+        draw_cry_touch_bending(context, layout, obj, settings)
 
 
 class VERTEXCOLORMASTER_MT_PieMain(Menu):
@@ -392,6 +403,48 @@ def draw_misc_operations(context, layout, obj, settings, mode='STANDARD', pie=Fa
     row.operator('vertexcolormaster.bake_to_texture', text="Bake to Texture", icon_value=icon_id('bake'))
 
 
+def draw_cry_grass_patch(context, layout, obj, settings):
+    col = layout.column(align=True)
+    row = col.row()
+    row.label(text="Grass Patch")
+
+    op_id = 'vertexcolormaster.cry_grass_patch'
+    col = layout.column(align=True)
+    row = col.row(align=True)
+    row.scale_y = 1.4
+    op = row.operator(op_id, text="Auto Paint B&W", icon='FORCE_WIND')
+    op.gradient_mode = 'PER_BLADE_Z'
+
+    row = col.row(align=True)
+    op = row.operator(op_id, text="Per Blade")
+    op.gradient_mode = 'PER_BLADE_Z'
+    op = row.operator(op_id, text="Height")
+    op.gradient_mode = 'GLOBAL_Z'
+    op = row.operator(op_id, text="UV")
+    op.gradient_mode = 'UV_V_UP'
+
+
+def draw_cry_merged_mesh(context, layout, obj, settings):
+    col = layout.column(align=True)
+    row = col.row()
+    row.label(text="Merged Mesh")
+
+    op_id = 'vertexcolormaster.cry_merged_mesh_dummies'
+    col = layout.column(align=True)
+    row = col.row(align=True)
+    row.scale_y = 1.4
+    op = row.operator(op_id, text="Generate Dummies", icon='EMPTY_AXIS')
+    op.mode = 'WHOLE'
+
+    row = col.row(align=True)
+    op = row.operator(op_id, text="Per Blade")
+    op.mode = 'PER_BLADE'
+    row.operator('vertexcolormaster.cry_merged_mesh_clear_dummies', text="Clear", icon='TRASH')
+
+    row = col.row(align=True)
+    row.operator('vertexcolormaster.cry_clear_vertex_colors', text="Remove Vertex Colors", icon='X')
+
+
 def draw_cry_detail_bending(context, layout, obj, settings):
     col = layout.column(align=True)
     row = col.row()
@@ -419,3 +472,25 @@ def draw_cry_detail_bending(context, layout, obj, settings):
     op = row.operator(op_id, text="B Bend")
     op.write_r, op.write_g, op.write_b = False, False, True
     op.other_channels = 'KEEP'
+
+
+def draw_cry_touch_bending(context, layout, obj, settings):
+    col = layout.column(align=True)
+    row = col.row()
+    row.label(text="Touch Bending")
+
+    op_id = 'vertexcolormaster.cry_touch_bending_dummies'
+    col = layout.column(align=True)
+    row = col.row(align=True)
+    row.scale_y = 1.4
+    op = row.operator(op_id, text="Generate Dummies", icon='SNAP_VERTEX')
+    op.mode = 'UNIQUE_UV'
+
+    row = col.row(align=True)
+    op = row.operator(op_id, text="Per Leaf")
+    op.mode = 'PER_BLADE'
+    row.operator('vertexcolormaster.cry_merged_mesh_clear_dummies', text="Clear", icon='TRASH')
+
+    row = col.row(align=True)
+    row.operator('vertexcolormaster.cry_touch_bending_proxy', text="Create tb_proxy", icon='MESH_CUBE')
+    row.operator('vertexcolormaster.cry_touch_bending_clear_proxy', text="", icon='TRASH')

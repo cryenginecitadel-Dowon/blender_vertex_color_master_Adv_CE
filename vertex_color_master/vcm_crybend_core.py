@@ -447,3 +447,403 @@ def compute_detail_bending(co, loop_vert, poly_start, poly_total, uvs, params,
 
     return {'r': r, 'g': g, 'b': b, 'islands': island_count,
             'split_leaves': n_split, 'border_leaves': n_border}
+
+
+# ---------------------------------------------------------------------
+# Grass Patch (grayscale root-to-tip vertex deformation mask)
+# ---------------------------------------------------------------------
+
+class GrassPatchParams:
+    """Plain container for Grass Patch generator settings."""
+
+    def __init__(self, **kw):
+        self.gradient_mode = 'PER_BLADE_Z'  # 'PER_BLADE_Z' | 'GLOBAL_Z' | 'PER_BLADE_AXIS' | 'UV_V_UP' | 'UV_V_DOWN'
+        self.island_mode = 'UV'             # 'UV' | 'MESH'
+        self.root = np.zeros(3)             # plant root position (object local space)
+
+        self.base_black = 0.0               # bottom fraction clamped to 0.0 (black root lock)
+        self.tip_white = 1.0                # upper fraction clamped to 1.0 (full white tip)
+        self.gamma = 1.0                    # power curve from root to tip
+        self.min_value = 0.0                # minimum grayscale output
+        self.max_value = 1.0                # maximum grayscale output
+        self.invert = False                 # flip 0 <-> 1
+
+        self.tip_variation = 0.0            # per-blade random attenuation at tip (0 = uniform)
+        self.seed = 1
+
+        for k, v in kw.items():
+            setattr(self, k, v)
+
+
+def _normalize_span(values):
+    """Normalize a 1D array to [0.0, 1.0]; flat spans return zeros."""
+    if len(values) == 0:
+        return np.zeros(0, dtype=np.float64)
+    vmin = float(values.min())
+    vmax = float(values.max())
+    span = vmax - vmin
+    if span <= 1e-12:
+        return np.zeros(len(values), dtype=np.float64)
+    return (values - vmin) / span
+
+
+def compute_grass_patch(co, loop_vert, poly_start, poly_total, uvs, params,
+                        island_of_poly=None, island_count=None):
+    """
+    Compute per-loop grayscale (0 = black root, 1 = white tip) for CryEngine Grass Patch
+    vertex deformation.
+    Returns dict with 'value' (L,) float array and 'islands' count.
+    """
+    p = params
+    n_loops = len(loop_vert)
+    if n_loops == 0:
+        return {'value': np.zeros(0, dtype=np.float64), 'islands': 0}
+
+    pos = co[loop_vert]
+    root = np.asarray(p.root, dtype=np.float64)
+
+    need_islands = (p.gradient_mode != 'GLOBAL_Z') or (p.tip_variation > 0.0)
+    use_uv = uvs is not None and p.island_mode == 'UV'
+
+    if need_islands:
+        loop_poly = build_loop_poly(poly_start, poly_total, n_loops)
+        if island_of_poly is None:
+            island_of_poly, island_count = build_face_islands(
+                loop_vert, poly_start, poly_total, uvs if use_uv else None)
+        loop_island = island_of_poly[loop_poly]
+        order = np.argsort(loop_island, kind='stable')
+        bounds = np.searchsorted(loop_island[order], np.arange(island_count + 1))
+
+    t = np.zeros(n_loops, dtype=np.float64)
+    mode = p.gradient_mode
+    if mode in ('UV_V_UP', 'UV_V_DOWN') and uvs is None:
+        mode = 'PER_BLADE_Z'
+
+    if mode == 'GLOBAL_Z':
+        z = pos[:, 2] - root[2]
+        z_max = float(z.max())
+        t = np.clip(z / z_max, 0.0, 1.0) if z_max > 1e-12 else np.zeros(n_loops, dtype=np.float64)
+    else:
+        for k in range(island_count):
+            L = order[bounds[k]:bounds[k + 1]]
+            if len(L) == 0:
+                continue
+
+            if mode == 'PER_BLADE_Z':
+                t[L] = _normalize_span(pos[L, 2])
+            elif mode == 'UV_V_UP':
+                t[L] = _normalize_span(uvs[L, 1].astype(np.float64))
+            elif mode == 'UV_V_DOWN':
+                t[L] = _normalize_span(-uvs[L, 1].astype(np.float64))
+            else:  # PER_BLADE_AXIS
+                pts2 = uvs[L].astype(np.float64) if use_uv else _flatten_3d(pos[L])
+                if len(np.unique(np.round(pts2, 6), axis=0)) < 3:
+                    t[L] = _normalize_span(pos[L, 2])
+                    continue
+
+                c, major, _ = _pca_2d(pts2)
+                s = (pts2 - c) @ major
+                z = pos[L, 2]
+                corr_z = float(np.sum((s - s.mean()) * (z - z.mean())))
+                if abs(corr_z) > 1e-12:
+                    if corr_z < 0.0:
+                        s = -s
+                else:
+                    d = np.linalg.norm(pos[L] - root, axis=1)
+                    if float(np.sum((s - s.mean()) * (d - d.mean()))) < 0.0:
+                        s = -s
+                t[L] = _normalize_span(s)
+
+    if p.tip_white <= p.base_black + 1e-6:
+        t = np.where(t > p.base_black, 1.0, 0.0)
+    else:
+        t = np.clip((t - p.base_black) / (p.tip_white - p.base_black), 0.0, 1.0)
+
+    t = t ** max(p.gamma, 1e-3)
+
+    if p.tip_variation > 0.0 and need_islands:
+        tv = min(max(float(p.tip_variation), 0.0), 1.0)
+        rng = random.Random(p.seed)
+        for k in range(island_count):
+            L = order[bounds[k]:bounds[k + 1]]
+            scale = 1.0 - rng.random() * tv
+            if len(L):
+                t[L] *= scale
+
+    if p.invert:
+        t = 1.0 - t
+
+    val = np.clip(p.min_value + t * (p.max_value - p.min_value), 0.0, 1.0)
+    return {'value': val, 'islands': int(island_count) if need_islands else 1}
+
+
+# ---------------------------------------------------------------------
+# Merged Mesh (rope helper dummy centerline positions)
+# ---------------------------------------------------------------------
+
+class MergedMeshParams:
+    """Plain container for Merged Mesh dummy generator settings."""
+
+    def __init__(self, **kw):
+        self.mode = 'WHOLE'             # 'WHOLE' | 'PER_BLADE'
+        self.island_mode = 'UV'         # 'UV' | 'MESH'
+        self.axis_mode = 'HEIGHT_Z'     # 'HEIGHT_Z' | 'BLADE_AXIS'
+        self.points = 3                 # dummies per branch chain (>= 2)
+        self.base_offset = 0.0          # inset fraction from bottom
+        self.tip_offset = 0.0           # inset fraction from top
+
+        for k, v in kw.items():
+            setattr(self, k, v)
+
+
+def _branch_centerline_points(v_co, points, axis_mode='HEIGHT_Z', base_offset=0.0, tip_offset=0.0):
+    """Sample `points` positions along the surface centerline of `v_co` (V, 3)."""
+    n_pts = max(2, int(points))
+    if len(v_co) == 0:
+        return np.zeros((n_pts, 3), dtype=np.float64)
+
+    if axis_mode == 'BLADE_AXIS' and len(v_co) >= 3:
+        c = v_co.mean(axis=0)
+        x = v_co - c
+        cov = x.T @ x / len(v_co)
+        _w, v = np.linalg.eigh(cov)
+        s = x @ v[:, -1]
+        z = v_co[:, 2]
+        if float(np.sum((s - s.mean()) * (z - z.mean()))) < 0.0:
+            s = -s
+        t = _normalize_span(s)
+    else:
+        t = _normalize_span(v_co[:, 2])
+
+    if float(t.max() - t.min()) <= 1e-12:
+        return np.tile(v_co.mean(axis=0), (n_pts, 1))
+
+    n_bins = max(12, n_pts * 4)
+    idx = np.minimum((t * n_bins).astype(np.int64), n_bins - 1)
+    slice_t = []
+    slice_pos = []
+    for b in range(n_bins):
+        sel = idx == b
+        if np.any(sel):
+            slice_t.append(float(t[sel].mean()))
+            slice_pos.append(v_co[sel].mean(axis=0))
+
+    if len(slice_t) == 0:
+        return np.tile(v_co.mean(axis=0), (n_pts, 1))
+
+    st = np.asarray(slice_t, dtype=np.float64)
+    sp = np.asarray(slice_pos, dtype=np.float64)
+
+    t0 = min(max(float(base_offset), 0.0), 0.49)
+    t1 = max(min(1.0 - float(tip_offset), 1.0), t0 + 1e-4)
+    targets = np.linspace(t0, t1, n_pts)
+
+    out = np.empty((n_pts, 3), dtype=np.float64)
+    for ax in range(3):
+        out[:, ax] = np.interp(targets, st, sp[:, ax])
+    return out
+
+
+def compute_merged_mesh_dummies(co, loop_vert, poly_start, poly_total, uvs, params,
+                                island_of_poly=None, island_count=None):
+    """
+    Compute helper dummy positions (in object local space) for CryEngine Merged Meshes
+    rope chains (`branch1_1`, `branch1_2`, `branch1_3`, ...).
+    Returns dict with 'branches' (list of (points, 3) arrays) and 'islands' count.
+    """
+    if len(co) == 0 or len(loop_vert) == 0:
+        return {'branches': [], 'islands': 0}
+
+    p = params
+    if p.mode == 'WHOLE':
+        pts = _branch_centerline_points(
+            co, p.points, p.axis_mode, p.base_offset, p.tip_offset)
+        return {'branches': [pts], 'islands': 1}
+
+    use_uv = uvs is not None and p.island_mode == 'UV'
+    loop_poly = build_loop_poly(poly_start, poly_total, len(loop_vert))
+    if island_of_poly is None:
+        island_of_poly, island_count = build_face_islands(
+            loop_vert, poly_start, poly_total, uvs if use_uv else None)
+
+    loop_island = island_of_poly[loop_poly]
+    order = np.argsort(loop_island, kind='stable')
+    bounds = np.searchsorted(loop_island[order], np.arange(island_count + 1))
+
+    branches = []
+    for k in range(island_count):
+        L = order[bounds[k]:bounds[k + 1]]
+        if len(L) == 0:
+            continue
+        u_verts = np.unique(loop_vert[L])
+        pts = _branch_centerline_points(
+            co[u_verts], p.points, p.axis_mode, p.base_offset, p.tip_offset)
+        branches.append(pts)
+
+    return {'branches': branches, 'islands': len(branches)}
+
+
+# ---------------------------------------------------------------------
+# Touch Bending (vertex-snapped branch dummies + UV instancing)
+# ---------------------------------------------------------------------
+
+class TouchBendingParams:
+    """Plain container for Touch Bending dummy generator settings."""
+
+    def __init__(self, **kw):
+        self.mode = 'UNIQUE_UV'         # 'UNIQUE_UV' | 'PER_BLADE' | 'WHOLE'
+        self.island_mode = 'UV'         # 'UV' | 'MESH'
+        self.axis_mode = 'AUTO'         # 'AUTO' | 'UV_V_UP' | 'UV_V_DOWN'
+        self.root = np.zeros(3)         # plant root position (object local space)
+        self.points = 3                 # dummies per branch (CryEngine min = 3)
+        self.max_branches = 0           # 0 = all groups, > 0 = top N groups by leaf count
+        self.uv_overlap = 0.5           # UV bbox overlap ratio to group instanced leaves
+        self.base_offset = 0.0          # inset fraction from base
+        self.tip_offset = 0.0           # inset fraction from tip
+
+        for k, v in kw.items():
+            setattr(self, k, v)
+
+
+def _uv_bbox_overlap(box_a, box_b):
+    """Overlap ratio relative to the smaller UV shell bounding box."""
+    ax0, ay0, ax1, ay1 = box_a
+    bx0, by0, bx1, by1 = box_b
+    area_a = max(ax1 - ax0, 0.0) * max(ay1 - ay0, 0.0)
+    area_b = max(bx1 - bx0, 0.0) * max(by1 - by0, 0.0)
+    min_area = min(area_a, area_b)
+    if min_area <= 1e-12:
+        ca = ((ax0 + ax1) * 0.5, (ay0 + ay1) * 0.5)
+        cb = ((bx0 + bx1) * 0.5, (by0 + by1) * 0.5)
+        return 1.0 if (abs(ca[0] - cb[0]) <= 1e-3 and abs(ca[1] - cb[1]) <= 1e-3) else 0.0
+    ix = max(0.0, min(ax1, bx1) - max(ax0, bx0))
+    iy = max(0.0, min(ay1, by1) - max(ay0, by0))
+    return (ix * iy) / min_area
+
+
+def _snap_branch_to_vertices(co, loop_vert, L, uvs, use_uv, root, axis_mode,
+                             points, base_offset=0.0, tip_offset=0.0):
+    """Pick `points` vertices along a leaf/mesh and snap dummy positions exactly to them."""
+    n_pts = max(2, int(points))
+    pos_L = co[loop_vert[L]]
+    pts2 = uvs[L].astype(np.float64) if use_uv else _flatten_3d(pos_L)
+
+    if len(np.unique(np.round(pts2, 6), axis=0)) >= 3:
+        t_L, w_L = leaf_coordinates(pts2, pos_L, root, axis_mode if use_uv else 'AUTO')
+        d_mid_L, hw_L = midrib_frame(t_L, w_L, bins=8)
+        lat_L = np.clip(d_mid_L / np.maximum(hw_L, 1e-9), 0.0, 1.0)
+    else:
+        t_L = _normalize_span(pos_L[:, 2])
+        lat_L = np.zeros(len(L), dtype=np.float64)
+
+    lv_L = loop_vert[L]
+    u_verts, inv = np.unique(lv_L, return_inverse=True)
+    n_u = len(u_verts)
+    counts = np.bincount(inv, minlength=n_u).astype(np.float64)
+    v_t = np.bincount(inv, weights=t_L, minlength=n_u) / np.maximum(counts, 1.0)
+    v_lat = np.bincount(inv, weights=lat_L, minlength=n_u) / np.maximum(counts, 1.0)
+
+    t0 = min(max(float(base_offset), 0.0), 0.49)
+    t1 = max(min(1.0 - float(tip_offset), 1.0), t0 + 1e-4)
+    targets = np.linspace(t0, t1, n_pts)
+
+    used = np.zeros(n_u, dtype=bool)
+    chosen_verts = []
+    chosen_pts = []
+    for t_i in targets:
+        score = np.abs(v_t - t_i) + 0.25 * v_lat
+        avail = ~used
+        if np.any(avail):
+            masked = np.where(avail, score, np.inf)
+            best = int(np.argmin(masked))
+        else:
+            best = int(np.argmin(score))
+        used[best] = True
+        v_idx = int(u_verts[best])
+        chosen_verts.append(v_idx)
+        chosen_pts.append(co[v_idx].copy())
+
+    return np.asarray(chosen_pts, dtype=np.float64), chosen_verts
+
+
+def compute_touch_bending_dummies(co, loop_vert, poly_start, poly_total, uvs, params,
+                                  island_of_poly=None, island_count=None):
+    """
+    Compute vertex-snapped helper dummy positions (in object local space) for CryEngine
+    Touch Bending (`branch1_1..3`, `branch2_1..3`, ...).
+    In `UNIQUE_UV` mode, leaves sharing the same UV shell are grouped so only one
+    representative branch is generated per UV instance group.
+    Returns dict with 'branches', 'vert_indices', 'islands', 'uv_groups'.
+    """
+    if len(co) == 0 or len(loop_vert) == 0:
+        return {'branches': [], 'vert_indices': [], 'islands': 0, 'uv_groups': 0}
+
+    p = params
+    root = np.asarray(p.root, dtype=np.float64)
+    use_uv = uvs is not None and p.island_mode == 'UV'
+
+    if p.mode == 'WHOLE':
+        all_L = np.arange(len(loop_vert), dtype=np.int64)
+        pts, v_ids = _snap_branch_to_vertices(
+            co, loop_vert, all_L, uvs, use_uv, root, p.axis_mode,
+            p.points, p.base_offset, p.tip_offset)
+        return {'branches': [pts], 'vert_indices': [v_ids], 'islands': 1, 'uv_groups': 1}
+
+    loop_poly = build_loop_poly(poly_start, poly_total, len(loop_vert))
+    if island_of_poly is None:
+        island_of_poly, island_count = build_face_islands(
+            loop_vert, poly_start, poly_total, uvs if use_uv else None)
+
+    loop_island = island_of_poly[loop_poly]
+    order = np.argsort(loop_island, kind='stable')
+    bounds = np.searchsorted(loop_island[order], np.arange(island_count + 1))
+
+    island_loops = []
+    for k in range(island_count):
+        L = order[bounds[k]:bounds[k + 1]]
+        if len(L) > 0:
+            island_loops.append(L)
+
+    if p.mode == 'UNIQUE_UV' and uvs is not None and len(island_loops):
+        groups = []  # each: {'box': (u0,v0,u1,v1), 'members': [L, ...], 'first_idx': int}
+        for idx_k, L in enumerate(island_loops):
+            uv_k = uvs[L]
+            box_k = (float(uv_k[:, 0].min()), float(uv_k[:, 1].min()),
+                     float(uv_k[:, 0].max()), float(uv_k[:, 1].max()))
+            placed = False
+            for grp in groups:
+                if _uv_bbox_overlap(box_k, grp['box']) >= p.uv_overlap:
+                    grp['members'].append(L)
+                    placed = True
+                    break
+            if not placed:
+                groups.append({'box': box_k, 'members': [L], 'first_idx': idx_k})
+
+        groups.sort(key=lambda g: (-len(g['members']), g['first_idx']))
+        uv_group_count = len(groups)
+        selected_loops = [
+            max(grp['members'], key=lambda arr: len(np.unique(loop_vert[arr])))
+            for grp in groups
+        ]
+    else:
+        selected_loops = island_loops
+        uv_group_count = len(selected_loops)
+
+    if p.max_branches > 0:
+        selected_loops = selected_loops[:int(p.max_branches)]
+
+    branches = []
+    vert_indices = []
+    for L in selected_loops:
+        pts, v_ids = _snap_branch_to_vertices(
+            co, loop_vert, L, uvs, use_uv, root, p.axis_mode,
+            p.points, p.base_offset, p.tip_offset)
+        branches.append(pts)
+        vert_indices.append(v_ids)
+
+    return {
+        'branches': branches,
+        'vert_indices': vert_indices,
+        'islands': int(island_count),
+        'uv_groups': int(uv_group_count),
+    }

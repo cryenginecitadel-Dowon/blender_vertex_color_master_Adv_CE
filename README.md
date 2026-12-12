@@ -37,7 +37,23 @@ This fork keeps the original VCM workflow intact and adds CryEngine-focused auto
   - *Random Mesh Island Colors*, *Islands* and *Blur Channel Values* no longer switch to Edit / Weight Paint mode internally; they work directly on mesh data, which is also faster.
   - *Fill*, *Invert* and *Posterize* remember the channels they were run on, and the channels can be changed in the Redo panel.
 
-### CryEngine Detail Bending (new)
+### CryEngine Vegetation Tools (**CryEngine Option** panel)
+
+Available in the **VCM** sidebar tab in both **Object** and **Vertex Paint** modes, kept apart from the original VCM tools:
+
+#### Grass Patch
+Automatically paints black-to-white grayscale vertex colors (`0` at the root → `1` at the tip) for CryEngine Grass Patch vertex deformation so roots stay anchored while tips sway in the wind:
+
+- **Modes:** *Per Blade Height* (default, paints each blade/card bottom-to-top), *Patch Height (Z)*, *Per Blade Length*, and *UV V Up / Down*.
+- **Redo tuning:** *Base Black* (locks the lower portion to pure black), *Tip White*, *Gamma*, *Min/Max*, *Invert*, *Tip Variation* per blade, *Alpha* handling (*Keep* existing AO / *Set to 1.0* / *Copy B&W*), *Exact Byte Values*, and paint mask support.
+
+#### Merged Mesh
+Generates CryEngine rope-based bending helper dummies (`branch1_1`, `branch1_2`, `branch1_3`, …) along the mesh surface centerline for Merged Mesh grass:
+
+- **Unscaled Cube Empties:** creates parented `Empty` helpers (`scale = (1, 1, 1)`) displayed as *Cube* (*Auto Size* & *In Front* enabled by default) in *Whole Mesh* or *Per Blade* mode.
+- **Cleanup helpers:** *Clear* removes `branch*_*` dummies; *Remove Vertex Colors* strips unneeded color attributes to save memory.
+
+#### Detail Bending
 
 <img src="README_img/vcm_adv_ce_detail_bending.gif" width="802" alt="CryEngine Detail Bending in Vertex Color Master Adv CE">
 
@@ -59,7 +75,13 @@ CryEngine vegetation uses vertex colors to drive Detail Bending:
 - **Exact byte values:** a painted 1.0 is stored as exactly 255, so the engine reads what you painted.
 - Works with paint masks, an optional stem vertex group, and the Redo panel for live tuning.
 
-You'll find it in the **VCM** sidebar tab in Vertex Paint mode, in its own **CryEngine Option** panel (kept apart from the original VCM tools) under **Detail Bending**. Use *Auto Paint RGB* for a full setup, or *R Edge / G Phase / B Bend* to re-paint a single channel.
+Use *Auto Paint RGB* for a full setup, or *R Edge / G Phase / B Bend* to re-paint a single channel.
+
+#### Touch Bending
+Generates vertex-snapped helper dummies and a trigger volume for CryEngine Touch Bending bushes and plants:
+
+- **Vertex-snapped `branchN_1..3` dummies:** snaps `Empty` chains to actual mesh vertices from leaf base to tip. *Unique UV Shells* mode groups leaves sharing the same UV space so only one representative branch is created per UV group (matching CryEngine's UV instancing), with *Max Branches*, *Per Leaf*, and *Whole Mesh* options.
+- **`Create tb_proxy`:** creates a semi-transparent red proxy mesh (*Box*, *Cylinder*, or *Icosphere*, configurable *Coverage*) parented to the plant for the no-collide trigger volume.
 
 ### New general vertex color tools
 Added to the main **Vertex Color Master** panel (*Misc Operations*), useful for any asset:
@@ -76,7 +98,7 @@ Added to the main **Vertex Color Master** panel (*Misc Operations*), useful for 
 
   <img src="README_img/vcm_bake_to_texture.gif" width="872" alt="Bake to Texture">
 
-The panel title shows the installed version (e.g. *Vertex Color Master v0.94.0*).
+The panel title shows the installed version (e.g. *Vertex Color Master v0.95.0*).
 
 ---
 
@@ -101,6 +123,7 @@ Feedback and issue reports from CryEngine artists are very welcome.
 
 | Version | Changes |
 |---|---|
+| 0.95.0 | CryEngine Option available in Object & Vertex Paint modes; added Grass Patch (B&W), Merged Mesh dummies, and Touch Bending vertex-snapped dummies & `tb_proxy` |
 | 0.94.0 | CryEngine Option panel, Ambient Occlusion, Gradient from Selection, Bake to Texture, version in panel title |
 | 0.93.0 | Blender 5.x Unified Color support, undo-safe Isolate brush colors, brush asset switching for Mix / Add / Sub / Blur |
 | 0.92.0 | Redo panel fixes: gradient, island colors, channel blur, Fill / Invert / Posterize channels |
